@@ -1,0 +1,101 @@
+# 线协议、发现与蓝牙配网
+
+[English](PROTOCOL.md) · [引脚定义](PINOUT_zh.md) · [开发指南](DEVELOPMENT_zh.md)
+
+## 1. 帧格式（TCP 7799 端口）
+
+`probex-firmware-esp` 通过 lwIP 原始 TCP 服务端在 IPv4 TCP（默认端口 `7799`，可通过 `CONFIG_PROBEX_TCP_PORT` 配置）上提供完全兼容的 **ProbeX V2.0** 应用帧格式。
+
+| 字节偏移 | 请求 | 响应 |
+| --- | --- | --- |
+| `0` | Tunnel ID | Tunnel ID |
+| `1` | Flags / 帧类别（`0` = 请求） | Flags / 帧类别（`1` = 响应，bit 2 = 错误） |
+| `2–3` | 非零请求 tag（小端） | 匹配 tag |
+| `4–5` | Body 字节长度（小端） | Body 字节长度（小端） |
+| `6` | Opcode | Opcode |
+| `7` | Instance | Status |
+
+- 单帧最大 body 长度：ESP32-C6 默认 `4092` B（`CONFIG_PROBEX_MAX_WIRE_PAYLOAD`）。
+- 同一时刻仅允许一个 TCP 客户端占用调试会话；活动会话或清理阶段会拒绝新连接。
+- 客户端建立连接后须在 5 秒内发送 `CONTROL_OP_HELLO`。
+- 开启 TCP keepalive（空闲 `10 s`、间隔 `3 s`、探测 `3` 次）与 `5 s` 进度超时保护，异常断线后自动释放目标引脚。
+
+## 2. 隧道能力发现
+
+主机完成 `HELLO` 后，通过 `ENUM_TUNNELS` 与 `GET_LIMITS` 动态获取能力：
+
+| 隧道 | 版本 | 能力 |
+| --- | --- | --- |
+| `0x00` | Control | 会话建立、`ENUM_TUNNELS`、`GET_LIMITS`、`RESET_SESSION` |
+| `0x01` | RISC-V Debug | SBA、抽象寄存器/内存读写、Progbuf、触发器 |
+| `0x02` | Raw JTAG | 4 线 IEEE 1149.1 扫描（最高 **20 MHz**，PARLIO TX+RX DMA） |
+| `0x03` | Arm CoreSight | SWD（SPI2 3 线）与 JTAG-DP（PARLIO），最高 **20 MHz** |
+| `0x04` | WCH Direct | SDI（最高 **10 MHz**，RMT 80 MHz）与 RVSWD（请求最高 **1 MHz**，直连 GPIO） |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1（直连 GPIO，请求最高 **1 MHz**） |
+| `0x11` | 硬件 SPI2 | 原生 FSPI IO_MUX `x1`/`x2` GDMA 传输（已移除 QSPI） |
+| `0x80` | 私有 GPIO/复位 | 6 路逻辑 GPIO（`IO0`–`IO5`）+ `nRST` / `nTRST` |
+
+C6 的 SWD 短相位（最多 64 位）使用 SPI2 FIFO 轮询，普通 SPI 隧道 `0x11` 仍用 GDMA。
+
+8 MHz 及以上，仅 RV DMI 和 Arm JTAG-DP 的专用扫描允许在满足最小空闲拍数后，在 Run-Test/Idle 多发 0～7 拍。典型 DMI 帧本身 46 拍，要求至少空闲 0、7、18 拍时，实际分别为 48、56、64 拍。Arm 单 TAP 的 40 拍不用补，另有一个 BYPASS 位时则从 41 补到 48。低速与原始 JTAG 均保持请求拍数，例如 raw 46 拍为 40 拍 DMA + 6 拍 GPIO。
+
+48 拍发送 48 字节波形，实际接收 6 字节 TDO，DMA 缓冲区容量按 32 位对齐到 8 字节；56 拍时则接收 7 字节、容量仍为 8。结束位置由有效长度决定，不由缓冲区容量决定。驱动回报字节数不符即失败，不重放。上述边沿和错误路径已在模型验证；实板仍需确认 GDMA 末尾不足一字的回报、TCK 数量和读回值，再评估吞吐。
+
+原始 `EXECUTE` 始终精确执行报文指定的拍数。上位机可显式调用 `probex-core` 的 `jtag_execute_packed_allow_idle`：仅在完整四线向量的终态已确认为空闲时，补发 TMS=TDI=0 的时钟，并在返回时屏蔽多采的 TDO。固件不猜测 TAP 状态，也不改变原始线协议。
+
+ESP32-C6 的 ARM `SWJ_PINS` 可控制时钟、模式/数据、JTAG TDI 和目标复位。若要拉低 `nTRST`，请先释放调试会话，再使用 GPIO/复位通道（`0x80`）。
+
+可选调试时钟请求值（非实测保证）：
+- **JTAG / Arm JTAG / Arm SWD：** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz`（**13 档**）
+- **cJTAG / RVSWD（直连 `DATA_nOE = -1`）：** `100 kHz, 500 kHz, 1 MHz`（**3 档**）
+- **WCH SDI：** `100 kHz, 500 kHz, 1–10 MHz`（**12 档**）
+- **硬件 SPI2（`0x11`）：** `50 kHz – 80 MHz`（按分频取整）
+
+## 3. 蓝牙 LE 配网（BLE Provisioning）
+
+- 框架：乐鑫 `espressif/network_provisioning` + **NimBLE**（ESP-IDF v6.0 已移除旧版 `wifi_provisioning`）。
+- 安全模式：**Security 1**（Curve25519 密钥交换、AES-CTR 加密、PoP 校验）。
+- 广播名称：`PROBEX-XXXXXX`（取自 Wi-Fi STA MAC 后三字节）。
+- 默认 PoP：`px-xxxxxx`（可通过 `CONFIG_PROBEX_BLE_POP_CUSTOM` 自定义）。
+- 服务 UUID：`b4df5a1c-3f6b-f4bf-ea4a-820304901a02`。
+- 配网成功后凭证保存至 NVS。当开启 `CONFIG_PROBEX_FREE_BLE_AFTER_PROV=y`（ESP32-C6 默认开启）时，自动释放 BLE 控制器与协议栈内存，提升可用堆并降低 2.4 GHz 共存抖动。
+
+```mermaid
+sequenceDiagram
+    participant U as 手机 App / CLI
+    participant E as ProbeX ESP
+    participant R as Wi-Fi 路由器
+    participant H as probex-cli
+    E->>E: NVS 无凭证 -> 启动 NimBLE 配网
+    U->>E: 连接 PROBEX-XXXXXX（Security 1 + PoP）
+    U->>E: 下发 SSID 与密码
+    E->>R: 发起 STA 关联与 DHCP
+    R-->>E: 分配 IPv4 地址
+    E->>E: 保存至 NVS，按需释放 BLE RAM
+    E->>E: 启动 mDNS (_probex._tcp:7799) 与 TCP :7799
+    H->>E: tcp://probex-xxxxxx.local:7799 (HELLO)
+    E-->>H: 返回能力与缓冲区上限
+```
+
+## 4. mDNS 服务发现
+
+| 字段 | 值 |
+| --- | --- |
+| 主机名 | `probex-xxxxxx.local` |
+| 服务类型 | `_probex._tcp` |
+| 端口 | `7799`（`CONFIG_PROBEX_TCP_PORT`） |
+| TXT `board` | `esp32c6` |
+| TXT `proto` | `2.0` |
+| TXT `serial` | `PXESP-XXXXXX` |
+
+## 5. 串口控制台命令
+
+通过原生 USB Serial/JTAG 端口（`115200` 波特率 / `idf.py monitor`）输入：
+
+- `wifi-status` — 查看序列号、主机名、IP 与 BLE 配网状态
+- `wifi-reset` — 清除 NVS 中的 Wi-Fi 凭证并重启进入 BLE 配网
+- `help` — 显示命令列表
+
+## 6. 安全提示
+
+TCP `7799` 端口传输的是**未加密、未认证**的 ProbeX 原始帧。请勿暴露在不可信网络中，也不要做公网端口映射。

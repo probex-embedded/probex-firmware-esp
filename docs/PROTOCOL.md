@@ -1,0 +1,111 @@
+# Wire Protocol, Discovery & BLE Provisioning
+
+[简体中文](PROTOCOL_zh.md) · [Pinout](PINOUT.md) · [Development](DEVELOPMENT.md)
+
+## 1. Frame Format (TCP Port 7799)
+
+`probex-firmware-esp` serves the exact **ProbeX V2.0** application frame format
+over IPv4 TCP (default port `7799`, configurable via `CONFIG_PROBEX_TCP_PORT`)
+using an lwIP raw TCP server.
+
+| Byte offset | Request | Response |
+| --- | --- | --- |
+| `0` | Tunnel ID | Tunnel ID |
+| `1` | Flags / frame class (`0` = request) | Flags / frame class (`1` = response, bit 2 = error) |
+| `2–3` | Nonzero request tag (LE) | Matching tag |
+| `4–5` | Body length (LE) | Body length (LE) |
+| `6` | Opcode | Opcode |
+| `7` | Instance | Status |
+
+- Maximum body length is `4092` B on ESP32-C6
+  (`CONFIG_PROBEX_MAX_WIRE_PAYLOAD`).
+- Only one TCP client may own the probe session at a time. New connections are
+  rejected while a session is active or being torn down.
+- Clients must send `CONTROL_OP_HELLO` within 5 seconds of connecting.
+- TCP keepalive (`10 s` idle, `3 s` interval, `3` probes) and a `5 s` progress
+  watchdog automatically clean up dead peers and release target pins.
+
+## 2. Tunnel Discovery
+
+After `HELLO`, hosts query `ENUM_TUNNELS` and `GET_LIMITS` rather than assuming
+features from a board name:
+
+| Tunnel | Version | Capability |
+| --- | --- | --- |
+| `0x00` | Control | Session setup, `ENUM_TUNNELS`, `GET_LIMITS`, `RESET_SESSION` |
+| `0x01` | RISC-V Debug | SBA, abstract register/memory access, progbuf, triggers |
+| `0x02` | Raw JTAG | 4-wire IEEE 1149.1 scans (up to **20 MHz**, PARLIO TX+RX DMA) |
+| `0x03` | Arm CoreSight | SWD (SPI2 3-wire) and JTAG-DP (PARLIO), up to **20 MHz** |
+| `0x04` | WCH Direct | SDI (up to **10 MHz**, RMT 80 MHz) and RVSWD (up to **1 MHz**, direct GPIO) |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1 (up to **1 MHz** direct GPIO) |
+| `0x11` | Hardware SPI2 | `x1`/`x2` GDMA transfers on native FSPI IO_MUX (QSPI removed) |
+| `0x80` | Private GPIO/Reset | 6 logical GPIOs (`IO0`–`IO5`) + `nRST` / `nTRST` |
+
+On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO; tunnel `0x11` still uses GDMA.
+
+At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits; one BYPASS bit makes it 41 → 48. Slower links and raw JTAG vectors keep the exact requested count (e.g. raw 46 = 40 DMA + 6 GPIO).
+
+A 48-TCK block transmits 48 waveform bytes and captures 6 TDO bytes in an 8-byte DMA buffer (capacity rounded to a whole 32-bit word) (56 TCK: 7 in 8). The delimiter ends capture at 6 or 7, not at buffer capacity; any other completion count fails the scan without replay. The edge model verifies these cases. On a real C6, check the final partial GDMA word, TCK count and readback before quoting throughput.
+
+Raw `EXECUTE` always clocks exactly the count in the request. A host using `probex-core` may explicitly call `jtag_execute_packed_allow_idle` to append zero TMS/TDI pairs to a complete four-wire vector whose final TAP state is proven idle. The host hides those TDO bits; the firmware does not infer state or change the raw wire ABI.
+
+On ESP32-C6, ARM `SWJ_PINS` can drive the clock, mode/data, JTAG TDI and target reset. To assert `nTRST`, release the debug session first and use the GPIO/Reset tunnel (`0x80`).
+
+Supported debug clock steps:
+- **JTAG / Arm JTAG / Arm SWD:** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz` (**13 steps**)
+- **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1 MHz` (**3 steps**)
+- **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**)
+- **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (divider-rounded)
+
+## 3. Bluetooth LE Wi-Fi Provisioning
+
+- Framework: Espressif `espressif/network_provisioning` over **NimBLE**
+  (`wifi_provisioning` was removed in ESP-IDF v6.0).
+- Security: **Security 1** (Curve25519 key exchange, AES-CTR encryption, PoP).
+- Advertising name: `PROBEX-XXXXXX` (last 3 bytes of Wi-Fi STA MAC).
+- Default PoP: `px-xxxxxx` (override with `CONFIG_PROBEX_BLE_POP_CUSTOM`).
+- Service UUID: `b4df5a1c-3f6b-f4bf-ea4a-820304901a02`.
+- After provisioning completes, credentials are stored in NVS. When
+  `CONFIG_PROBEX_FREE_BLE_AFTER_PROV=y` (default on ESP32-C6), BLE controller
+  and host RAM are freed to maximize heap and eliminate 2.4 GHz coexistence jitter.
+
+```mermaid
+sequenceDiagram
+    participant U as Phone / CLI
+    participant E as ProbeX ESP
+    participant R as Wi-Fi Router
+    participant H as probex-cli
+    E->>E: No creds in NVS -> start NimBLE prov
+    U->>E: Connect PROBEX-XXXXXX (Security 1 + PoP)
+    U->>E: Send SSID + password
+    E->>R: Associate STA & DHCP
+    R-->>E: IPv4 address
+    E->>E: Save NVS, optionally free BLE RAM
+    E->>E: Start mDNS (_probex._tcp:7799) & TCP :7799
+    H->>E: tcp://probex-xxxxxx.local:7799 (HELLO)
+    E-->>H: Capabilities & limits
+```
+
+## 4. mDNS Discovery
+
+| Field | Value |
+| --- | --- |
+| Hostname | `probex-xxxxxx.local` |
+| Service | `_probex._tcp` |
+| Port | `7799` (`CONFIG_PROBEX_TCP_PORT`) |
+| TXT `board` | `esp32c6` |
+| TXT `proto` | `2.0` |
+| TXT `serial` | `PXESP-XXXXXX` |
+
+## 5. Serial Console Commands
+
+Connect to the native USB Serial/JTAG port (`115200` baud / `idf.py monitor`):
+
+- `wifi-status` — Show serial, hostname, IP, and BLE provisioning state
+- `wifi-reset` — Clear stored Wi-Fi credentials from NVS and reboot into BLE provisioning
+- `help` — List commands
+
+## 6. Security Notice
+
+TCP port `7799` transmits **unencrypted, unauthenticated** ProbeX frames. Do not
+expose it to untrusted networks or forward it over the internet.

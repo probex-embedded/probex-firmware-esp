@@ -1,0 +1,74 @@
+# 开发指南
+
+[English](DEVELOPMENT.md) · [引脚定义](PINOUT_zh.md) · [协议与配网](PROTOCOL_zh.md)
+
+## 仓库结构
+
+```text
+probex-firmware-esp/
+├── CMakeLists.txt                  # 顶层 ESP-IDF 工程
+├── partitions.csv                  # NVS + OTA_0/OTA_1 分区（支持 >= 4 MB Flash）
+├── sdkconfig.defaults              # 公共配置（lwIP 核心锁、NimBLE、TWDT）
+├── sdkconfig.defaults.esp32c6      # ESP32-C6 调优（单核、4092 B 载荷、释放 BLE）
+├── components/probex_core/         # 自包含可移植核心 + lwIP 原始 TCP 服务端
+├── main/
+│   ├── app_main.c                  # 任务调度与串口控制台
+│   ├── esp_pal.c                   # ESP-IDF PAL（周期计数、定时器、MAC UID、TWDT、RTC 故障记录）
+│   ├── esp_transport.c             # TCP 独占传输层，实现 probex_transport.h
+│   ├── wifi_prov.{c,h}             # NVS + Wi-Fi STA + NimBLE 配网 + BOOT 长按复位
+│   ├── mdns_service.{c,h}          # _probex._tcp:7799 局域网广播
+│   └── board_esp/                  # 板级 HAL 与全套调试/SPI/GPIO 后端
+│       ├── board_pins.h            # 基于 Kconfig 的 J-Link 20-Pin 映射与时钟上限
+│       ├── esp_gpio_fast.h         # IRAM w1ts/w1tc 寄存器级 GPIO 宏
+│       ├── esp_parlio_wire.h       # 共用 PARLIO TX+RX DMA 辅助层（最高 20 MHz）
+│       ├── esp_board_profile.c     # 能力声明、GPIO/复位接口（已移除 QSPI）
+│       ├── esp_jtag.c              # 4 线 RISC-V JTAG（PARLIO TX+RX DMA）
+│       ├── esp_arm.c               # Arm SWD（SPI2 3 线轮询）+ Arm JTAG（PARLIO）
+│       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG（直连 GPIO）
+│       ├── esp_wch.c               # WCH SDI（RMT 80 MHz）+ RVSWD（直连 GPIO）
+│       └── esp_spi.c               # 硬件 SPI2 + GDMA x1/x2（隧道 0x11）
+└── tools/ble_provision.py          # 桌面端 BLE Wi-Fi 配网辅助脚本
+```
+
+## 构建命令
+
+仅支持 ESP32-C6 构建。将 `sdkconfig` 放在构建目录内，避免覆盖其他工作配置：
+
+```sh
+source /path/to/esp-idf/export.sh
+
+# ESP32-C6
+idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32c6" set-target esp32c6
+idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
+```
+
+> **提示：** 如果根分区空间紧张，可将 ESP-IDF 和 `IDF_TOOLS_PATH` 安装到大容量分区（例如 `/mnt/dde-data/esp`）。
+
+## 主要 Kconfig 选项（`ProbeX ESP Configuration`）
+
+| 选项 | ESP32-C6 默认值 | 说明 |
+| --- | --- | --- |
+| `PROBEX_TCP_PORT` | `7799` | TCP 监听端口 |
+| `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | 单帧最大 ProbeX body 字节数 |
+| `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
+| `PROBEX_BLE_POP_CUSTOM` | `""` | 自定义 PoP（留空时由 MAC 派生 `px-xxxxxx`） |
+| `PROBEX_FREE_BLE_AFTER_PROV` | `y` | 配网完成后释放 BLE 内存 |
+| `PROBEX_PROV_RESET_GPIO` | `9` | 长按 3 秒清除 Wi-Fi 凭证的低有效按键引脚 |
+| `PROBEX_PIN_*` | 见 [PINOUT_zh.md](PINOUT_zh.md) | 覆盖任意调试、SPI、复位或逻辑 GPIO 引脚 |
+
+Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；显式长按 BOOT 或输入 wifi-reset 才重新配网。
+
+## 硬件加速与当前状态
+
+1. **已实现（已通过交叉编译，待真机与示波器验证）：**
+   - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 与 WCH RVSWD 采用直连 GPIO（最高请求频率 1 MHz）。
+   - **SPI2 3 线半双工轮询（最高 20 MHz）：** 原生 IO_MUX（`GPIO 6` / `GPIO 7`）Arm SWD，会话级持锁 + 内联 `TXDATA`/`RXDATA`。
+   - **RMT TX+RX 80 MHz / 12.5 ns（最高 10 MHz）：** `GPIO 7` 开漏 WCH SDI。
+   - **SPI2 + GDMA `x1`/`x2`（隧道 `0x11`）：** `≤64 B` 短帧自动走轮询模式。
+   - **热路径优化：** 配网结束后关闭 Wi-Fi 省电（`WIFI_PS_NONE`）、直连 FreeRTOS 任务通知唤醒（`xTaskNotifyGive`）、`w1ts`/`w1tc` Bank-0 寄存器操作。
+2. **下一步（真机联调与进一步优化）：**
+   - 示波器核验 20 MHz / 10 MHz 边沿对齐与信号完整性，完成全协议真机连接测试。
+   - 基于 PARLIO/SPI2 DMA 补齐 `sba_burst` / `rtt_read` / `periodic_batch` 流式加速。
+
+C6 的 PARLIO TX 使用 TDI/TMS/TCK 三个数据位，按每个 TCK 两个样本编码；RX 使用实际 TCK，完整 DMA 块之后使用 GPIO 精确完成尾部。短序列与尾部实际速度可能低于标称频率。C6 的 64 位协议时间戳按标称 CPU 频率缩放单调微秒时间（分辨率 1 µs），GPIO 热路径仍直接读取 32 位周期计数器。若使用 CLI BLE 配网，需激活 ESP-IDF 环境并安装其 test-specific Python 依赖（`install.sh --enable-test-specific`，随后重新 source export.sh）。

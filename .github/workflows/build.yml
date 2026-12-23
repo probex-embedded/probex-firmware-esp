@@ -1,0 +1,27 @@
+name: Build ESP Firmware
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    name: ESP32-C6
+    steps:
+      - uses: actions/checkout@v4
+      - name: C6 host regression tests
+        run: |
+          for test in tests/test_c6_*.py; do
+            python3 "$test"
+          done
+      - uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1.1
+          target: esp32c6
+          command: |
+            idf.py -B build-esp32c6 \
+              -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32c6" \
+              set-target esp32c6 &&
+            idf.py -B build-esp32c6 build

@@ -1,0 +1,34 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "esp_pal.c"
+        "esp_transport.c"
+        "wifi_prov.c"
+        "mdns_service.c"
+        "board_esp/esp_board_profile.c"
+        "board_esp/esp_jtag.c"
+        "board_esp/esp_arm.c"
+        "board_esp/esp_cjtag.c"
+        "board_esp/esp_wch.c"
+        "board_esp/esp_spi.c"
+    INCLUDE_DIRS
+        "."
+        "board_esp"
+    REQUIRES
+        probex_core
+        driver
+        esp_driver_gpio
+        esp_driver_parlio
+        esp_driver_rmt
+        esp_driver_spi
+        esp_event
+        esp_netif
+        esp_system
+        esp_timer
+        esp_wifi
+        lwip
+        nvs_flash
+        bt
+        network_provisioning
+        mdns
+)

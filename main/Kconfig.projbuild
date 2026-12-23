@@ -1,0 +1,165 @@
+menu "ProbeX ESP Configuration"
+
+    config PROBEX_TCP_PORT
+        int "ProbeX TCP server port"
+        range 1 65535
+        default 7799
+        help
+            TCP port serving raw ProbeX V2.0 frames (default 7799).
+            Matches probex-host-tools tcp://HOST:PORT.
+
+    config PROBEX_MAX_WIRE_PAYLOAD
+        int "Maximum ProbeX frame body payload (bytes)"
+        range 1024 8180
+        default 4092 if IDF_TARGET_ESP32C6
+        default 8180
+        help
+            Lower values reduce static SRAM usage on single-core/no-PSRAM chips.
+
+    config PROBEX_ENGINE_CORE
+        int "CPU core affinity for ProbeX protocol engine (-1 = no affinity)"
+        range -1 1
+        default 1 if !FREERTOS_UNICORE
+        default -1
+        help
+            Pin the ProbeX protocol and wire-driving task to Core 1 on dual-core
+            chips to isolate timing from Wi-Fi/BLE ISRs on Core 0.
+
+    menu "Wi-Fi & BLE Provisioning"
+
+        config PROBEX_BLE_POP_CUSTOM
+            string "Custom BLE provisioning Proof-of-Possession (empty = derive from MAC)"
+            default ""
+            help
+                When empty, the PoP is derived from the device MAC (printed on serial
+                console on first boot). Set a fixed string for bench testing if desired.
+
+        config PROBEX_FREE_BLE_AFTER_PROV
+            bool "Release BLE controller/host RAM after Wi-Fi provisioning"
+            default y
+            help
+                Recommended on ESP32-C6 to reclaim SRAM and prevent 2.4 GHz
+                Wi-Fi/BLE coexistence jitter during debug sessions.
+
+        config PROBEX_PROV_RESET_GPIO
+            int "Button GPIO to clear Wi-Fi credentials and re-enter BLE provisioning (-1 = disable)"
+            range -1 60
+            default 9 if IDF_TARGET_ESP32C6
+            default 0
+            help
+                Active-low button held for ~3 seconds clears stored Wi-Fi credentials
+                and restarts BLE provisioning. GPIO 9 is the BOOT button on ESP32-C6-DevKitC-1.
+
+        config PROBEX_STATUS_LED_GPIO
+            int "Status LED GPIO (-1 = disable)"
+            range -1 60
+            default 8 if IDF_TARGET_ESP32C6
+            default -1
+
+        config PROBEX_STATUS_LED_IS_WS2812
+            bool "Treat status LED GPIO as addressable RGB LED (not toggled digitally)"
+            default y if IDF_TARGET_ESP32C6
+            default n
+
+    endmenu
+
+    menu "Debug & Peripheral Pinout (Strapping-Free, Hardware-Accelerated)"
+
+        config PROBEX_PIN_TCK
+            int "TCK / TCKC / SWCLK / RVSWD_CLK / SPI_SCLK GPIO"
+            range 0 60
+            default 6 if IDF_TARGET_ESP32C6
+            default 12
+            help
+                ESP32-C6: GPIO 6 is native FSPICLK (IO_MUX). Driven by PARLIO clk_out
+                or SPI2 SCLK up to 20 MHz.
+
+        config PROBEX_PIN_TMS
+            int "TMS / TMSC / SWDIO / RVSWD_IO / SDI GPIO"
+            range 0 60
+            default 7 if IDF_TARGET_ESP32C6
+            default 10
+            help
+                ESP32-C6: GPIO 7 is native FSPID (IO_MUX). Pairing CLK=GPIO6 and
+                SWDIO=GPIO7 puts both 2-wire signals on native IO_MUX for clean
+                20 MHz SPI2 3-wire SWD, PARLIO cJTAG, and 80 MHz-tick RMT WCH SDI.
+
+        config PROBEX_PIN_TDI
+            int "TDI / SPI_CS# GPIO"
+            range 0 60
+            default 18 if IDF_TARGET_ESP32C6
+            default 11
+            help
+                ESP32-C6: GPIO 18 is non-strapping FSPICS2. Used as TDI in 4-wire
+                JTAG (PARLIO TX data[1]) and as software CS# in SPI2 mode.
+
+        config PROBEX_PIN_TDO
+            int "TDO / SPI_MISO GPIO"
+            range 0 60
+            default 2 if IDF_TARGET_ESP32C6
+            default 13
+            help
+                ESP32-C6: GPIO 2 is native FSPIQ (IO_MUX). Captured by PARLIO RX
+                (JTAG) or SPI2 MISO.
+
+        config PROBEX_PIN_DATA_NOE
+            int "Unidirectional output-buffer nOE GPIO (-1 = direct debug header)"
+            range -1 60
+            default -1 if IDF_TARGET_ESP32C6
+            default 14
+            help
+                Use -1 for direct 3.3 V DevKit wiring. A single-output buffer
+                with no target-side sense pin cannot read SWDIO/TMSC/SDI:
+                buffered carriers support only unidirectional signals.
+
+        config PROBEX_PIN_NRST
+            int "Target nRST (open-drain active-low) GPIO"
+            range 0 60
+            default 10 if IDF_TARGET_ESP32C6
+            default 16
+
+        config PROBEX_PIN_NTRST
+            int "Target nTRST (open-drain active-low) GPIO"
+            range 0 60
+            default 11 if IDF_TARGET_ESP32C6
+            default 17
+
+        config PROBEX_PIN_IO0
+            int "Logical IO0 GPIO"
+            range 0 60
+            default 20 if IDF_TARGET_ESP32C6
+            default 18
+
+        config PROBEX_PIN_IO1
+            int "Logical IO1 GPIO"
+            range 0 60
+            default 21 if IDF_TARGET_ESP32C6
+            default 19
+
+        config PROBEX_PIN_IO2
+            int "Logical IO2 GPIO"
+            range 0 60
+            default 22 if IDF_TARGET_ESP32C6
+            default 20
+
+        config PROBEX_PIN_IO3
+            int "Logical IO3 GPIO"
+            range 0 60
+            default 23 if IDF_TARGET_ESP32C6
+            default 21
+
+        config PROBEX_PIN_IO4
+            int "Logical IO4 GPIO"
+            range 0 60
+            default 19 if IDF_TARGET_ESP32C6
+            default 22
+
+        config PROBEX_PIN_IO5
+            int "Logical IO5 GPIO"
+            range 0 60
+            default 3 if IDF_TARGET_ESP32C6
+            default 23
+
+    endmenu
+
+endmenu
