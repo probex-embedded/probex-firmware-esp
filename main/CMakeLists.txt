@@ -5,6 +5,7 @@ idf_component_register(
         "esp_transport.c"
         "wifi_prov.c"
         "mdns_service.c"
+        "status_led.c"
         "board_esp/esp_board_profile.c"
         "board_esp/esp_jtag.c"
         "board_esp/esp_arm.c"

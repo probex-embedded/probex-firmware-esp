@@ -114,6 +114,19 @@ probex-cli --probe tcp://<IP>:7799 probe-info
 
 **重新配网：** 长按开发板 **BOOT** 按键（`GPIO 9`）约 3 秒，或在 **`USB`** 串口控制台输入 `wifi-reset`。Wi-Fi 临时断线会按指数退避自动重连，不会清空已保存凭证。
 
+## 板载 RGB 状态灯（GPIO 8）
+
+ESP32-C6-DevKitC-1 板载 WS2812 RGB 灯通过 RMT TX 通道驱动（默认亮度 20%，支持通过控制指令 `0x28` 调整 `0–100%`）：
+
+| 灯光效果 | 状态含义 |
+| --- | --- |
+| **红灯快闪**（200 ms） | 错误（如 TCP 端口绑定失败） |
+| **蓝灯呼吸**（~1.6 s） | BLE 配网中 |
+| **琥珀色慢闪**（500 ms） | Wi-Fi 连接中 / 未连接 |
+| **紫灯常亮** | 正在调试目标（调试引脚已被占用） |
+| **青灯常亮** | TCP 上位机已连接（空闲待命） |
+| **绿灯常亮** | Wi-Fi 已连接，TCP 服务就绪（等待上位机） |
+
 ## 许可证与来源
 
 BSD-3-Clause。详见 [LICENSE](LICENSE)、[licenses/](licenses/) 与 [docs/SOURCE-PROVENANCE_zh.md](docs/SOURCE-PROVENANCE_zh.md)。

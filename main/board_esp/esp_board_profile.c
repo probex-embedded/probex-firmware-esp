@@ -11,6 +11,7 @@
 #include "probex_pal.h"
 #include "probex_pin_arbiter.h"
 #include "probex_transport.h"
+#include "status_led.h"
 
 extern void esp_arm_park(void);
 extern bool esp_arm_pins_active(void);
@@ -50,8 +51,11 @@ static probex_board_info_t s_board_info = {
     .vtref_preset_mask = 1U << PROBEX_VOLTAGE_3V3,
     .target_reset_supported = true,
     .jtag_trst_supported = true,
-#if (CONFIG_PROBEX_STATUS_LED_GPIO >= 0) && !defined(CONFIG_PROBEX_STATUS_LED_IS_WS2812)
+#if CONFIG_PROBEX_STATUS_LED_GPIO >= 0
     .status_led_supported = true,
+    .get_status_led_brightness = probex_esp_status_led_get_brightness,
+    .set_status_led_brightness = probex_esp_status_led_set_brightness,
+    .get_status_led_state = probex_esp_status_led_get_state,
 #else
     .status_led_supported = false,
 #endif
@@ -142,25 +146,16 @@ bool probex_board_voltage_matched_for_debug(void)
 
 bool probex_board_status_led_init(void)
 {
-#if (CONFIG_PROBEX_STATUS_LED_GPIO >= 0) && !defined(CONFIG_PROBEX_STATUS_LED_IS_WS2812)
-    esp_fast_gpio_setup_bidir(CONFIG_PROBEX_STATUS_LED_GPIO, true, false);
-    return true;
-#else
-    return false;
-#endif
+    return probex_esp_status_led_init();
 }
 
 void probex_board_status_led_poll(probex_status_led_state_t state)
 {
-#if (CONFIG_PROBEX_STATUS_LED_GPIO >= 0) && !defined(CONFIG_PROBEX_STATUS_LED_IS_WS2812)
-    esp_fast_gpio_set(CONFIG_PROBEX_STATUS_LED_GPIO, state == PROBEX_STATUS_LED_READY);
-#else
     (void)state;
-#endif
 }
 
-void probex_status_led_init(void) { (void)probex_board_status_led_init(); }
-void probex_status_led_poll(void) {}
+void probex_status_led_init(void) { (void)probex_esp_status_led_init(); }
+void probex_status_led_poll(void) { probex_esp_status_led_poll(); }
 bool probex_board_debug_gpio_available(void) { return true; }
 
 void probex_board_debug_pins_park(void)

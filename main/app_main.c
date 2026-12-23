@@ -16,6 +16,7 @@
 #include "probex_watchdog.h"
 #include "sdkconfig.h"
 #include "spi0_dma.h"
+#include "status_led.h"
 #include "tcp_server.h"
 #include "tunnel_spi.h"
 #include "wifi_prov.h"
@@ -37,8 +38,10 @@ static void on_wifi_ip_change(bool connected, const char *ip_str)
             s_tcp_listening = probex_tcp_listen();
             UNLOCK_TCPIP_CORE();
             if (s_tcp_listening) {
+                probex_esp_status_led_set_error(false);
                 ESP_LOGI(TAG, "ProbeX TCP server listening on %s:%u", ip_str, CONFIG_PROBEX_TCP_PORT);
             } else {
+                probex_esp_status_led_set_error(true);
                 ESP_LOGE(TAG, "Failed to bind TCP port %u", CONFIG_PROBEX_TCP_PORT);
                 return;
             }
@@ -81,6 +84,7 @@ static void probex_housekeeping_task(void *arg)
 
     for (;;) {
         probex_wifi_button_poll();
+        probex_esp_status_led_poll();
 
         int ch = getchar();
         while (ch != EOF) {
@@ -108,6 +112,7 @@ static void probex_housekeeping_task(void *arg)
 void app_main(void)
 {
     ESP_LOGI(TAG, "ProbeX ESP firmware booting...");
+    (void)probex_esp_status_led_init();
     probex_esp_transport_init();
     /* The lwIP core must exist before the engine starts polling it. */
     probex_wifi_prov_init(on_wifi_ip_change);

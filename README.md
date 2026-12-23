@@ -117,6 +117,19 @@ probex-cli --probe tcp://<IP>:7799 probe-info
 
 **Re-provisioning:** Hold the **BOOT** button (`GPIO 9`) for ~3 seconds, or send `wifi-reset` over the **`USB`** Serial/JTAG console. Temporary Wi-Fi outages retry with bounded exponential backoff without erasing saved credentials.
 
+## Onboard RGB Status LED (GPIO 8)
+
+The ESP32-C6-DevKitC-1 onboard WS2812 RGB LED is driven via an unused RMT TX channel (default brightness 20%; adjustable `0–100%` via control opcode `0x28`):
+
+| Pattern | Meaning |
+| --- | --- |
+| **Red fast blink** (200 ms) | Error (e.g. TCP bind failure) |
+| **Blue breathing** (~1.6 s) | BLE provisioning active |
+| **Amber slow blink** (500 ms) | Connecting to Wi-Fi |
+| **Purple solid** | Debug transport active (pins owned) |
+| **Cyan solid** | TCP client connected (idle) |
+| **Green solid** | Wi-Fi connected, TCP listening |
+
 ## License & Provenance
 
 BSD-3-Clause. See [LICENSE](LICENSE), [licenses/](licenses/), and [docs/SOURCE-PROVENANCE.md](docs/SOURCE-PROVENANCE.md).
