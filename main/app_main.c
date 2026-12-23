@@ -43,7 +43,9 @@ static void on_wifi_ip_change(bool connected, const char *ip_str)
                 return;
             }
         }
+#if CONFIG_PROBEX_ENABLE_MDNS
         probex_mdns_start(probex_wifi_hostname(), probex_wifi_serial(), CONFIG_PROBEX_TCP_PORT);
+#endif
     }
 }
 

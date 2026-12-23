@@ -72,18 +72,50 @@ All GPIO pins, TCP port, BLE PoP, and core affinity can be customized via `idf.p
 
 ## First-Time Wi-Fi Setup (Bluetooth LE)
 
-1. Flash and boot the device. When no Wi-Fi credentials are stored in NVS, it starts **BLE provisioning** and prints:
-   - **BLE Name:** `PROBEX-XXXXXX`
-   - **PoP (Proof-of-Possession):** `px-xxxxxx` (derived from Wi-Fi STA MAC unless overridden by `CONFIG_PROBEX_BLE_POP_CUSTOM`)
-2. Provision Wi-Fi using either:
-   - Espressif's **ESP BLE Prov** app (iOS / Android), or
-   - `python3 tools/ble_provision.py --name PROBEX-XXXXXX --pop px-xxxxxx --ssid <SSID> --pass <PASS>`
-3. Once connected, the firmware advertises mDNS **`probex-xxxxxx.local`** (`_probex._tcp` port `7799`) and opens TCP port **`7799`**.
-4. Connect with `probex-host-tools`:
+When no Wi-Fi credentials are stored in NVS, the firmware automatically starts **BLE provisioning**:
+
+- **BLE Name:** `PROBEX-XXXXXX` (last 3 bytes of the Wi-Fi STA MAC)
+- **Default PoP (password):** **`probex1234`** (configurable via `CONFIG_PROBEX_BLE_POP_CUSTOM`; leave empty to derive per-device `px-xxxxxx` from the MAC)
+
+> **2.4 GHz Wi-Fi only** (ESP32-C6 does not support 5 GHz).
+
+### Option A: Mobile App (`ESP BLE Prov`)
+
+1. Open Espressif's **ESP BLE Prov** app (iOS / Android).
+2. On the QR scanner screen, tap **"I don't have a QR code"** for manual setup.
+3. Select **`PROBEX-XXXXXX`** and enter PoP **`probex1234`**.
+4. Choose your 2.4 GHz Wi-Fi network and enter the password.
+
+### Option B: Desktop CLI (`tools/ble_provision.py`)
+
+1. One-time setup — install ESP-IDF's `test-specific` Python dependencies (`bleak`, `protobuf`, `cryptography`):
    ```sh
-   probex-cli --probe tcp://probex-xxxxxx.local:7799 probe-info
+   $IDF_PATH/install.sh --enable-test-specific
+   source $IDF_PATH/export.sh
    ```
-5. Wi-Fi outages are retried with bounded exponential backoff; saved credentials are not erased automatically. **Re-provisioning:** Hold the **BOOT** button (`GPIO 9` on ESP32-C6) for 3 seconds, or send `wifi-reset` over the USB Serial/JTAG console.
+2. Run the provisioning script (`--pop` defaults to `probex1234`):
+   ```sh
+   python3 tools/ble_provision.py \
+     --name PROBEX-XXXXXX \
+     --ssid <YOUR_2G4_SSID> \
+     --pass <WIFI_PASSWORD>
+   ```
+   *(Pass `--pop <custom>` if you changed `CONFIG_PROBEX_BLE_POP_CUSTOM`.)*
+
+### Find the Assigned IP & Connect
+
+**mDNS is disabled by default** (enable `CONFIG_PROBEX_ENABLE_MDNS` in `menuconfig` if desired). After provisioning completes, find the IPv4 address using either method:
+
+1. **Serial console (recommended):** Connect to the **`USB`** port (`115200` baud). The firmware logs `Connected! IP: x.x.x.x (tcp://x.x.x.x:7799)`, and you can run `wifi-status` at any time.
+2. **Router DHCP client list:** Look for hostname **`probex-xxxxxx`** (lowercase BLE name, e.g. `PROBEX-023630` → `probex-023630`).
+
+Then verify with `probex-host-tools`:
+
+```sh
+probex-cli --probe tcp://<IP>:7799 probe-info
+```
+
+**Re-provisioning:** Hold the **BOOT** button (`GPIO 9`) for ~3 seconds, or send `wifi-reset` over the **`USB`** Serial/JTAG console. Temporary Wi-Fi outages retry with bounded exponential backoff without erasing saved credentials.
 
 ## License & Provenance
 

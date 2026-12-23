@@ -310,7 +310,11 @@ void probex_wifi_reset_provisioning(void)
 
 void probex_wifi_print_status(void)
 {
-    printf("ProbeX %s (%s.local)\n", s_serial, s_hostname);
+#if CONFIG_PROBEX_ENABLE_MDNS
+    printf("ProbeX %s (hostname=%s, mdns=%s.local)\n", s_serial, s_hostname, s_hostname);
+#else
+    printf("ProbeX %s (hostname=%s)\n", s_serial, s_hostname);
+#endif
     if (s_provisioning) {
         printf("Wi-Fi: provisioning via BLE (name=%s, pop=%s)\n", s_service_name, s_pop);
     } else if (s_connected) {

@@ -69,18 +69,50 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build flash monitor
 
 ## 首次蓝牙配网（BLE）
 
-1. 烧录并启动设备。当 NVS 中尚无 Wi-Fi 凭证时，固件会自动开启 **BLE 配网**，并在串口打印：
-   - **BLE 名称：** `PROBEX-XXXXXX`
-   - **PoP（校验码）：** `px-xxxxxx`（默认由 Wi-Fi STA MAC 派生，也可通过 `CONFIG_PROBEX_BLE_POP_CUSTOM` 固定）
-2. 可使用以下任一方式完成 Wi-Fi 配置：
-   - 乐鑫官方 **ESP BLE Prov** App（iOS / Android）
-   - 命令行脚本：`python3 tools/ble_provision.py --name PROBEX-XXXXXX --pop px-xxxxxx --ssid <SSID> --pass <PASS>`
-3. 连上路由器后，设备会通过 mDNS 广播 **`probex-xxxxxx.local`**（`_probex._tcp` 端口 `7799`）并启动 TCP `7799` 服务。
-4. 使用 `probex-host-tools` 连接：
+首次烧录启动时，NVS 中没有 Wi-Fi 凭证，固件会自动开启 **BLE 配网**：
+
+- **BLE 广播名：** `PROBEX-XXXXXX`（取自 Wi-Fi STA MAC 后 3 字节）
+- **默认 PoP（校验码）：** **`probex1234`**（可通过 `CONFIG_PROBEX_BLE_POP_CUSTOM` 修改；留空则按 MAC 生成 `px-xxxxxx`）
+
+> 仅支持 **2.4 GHz Wi-Fi**（ESP32-C6 不支持 5 GHz）。
+
+### 方式 A：手机 App 配网（ESP BLE Prov）
+
+1. 打开乐鑫官方 **ESP BLE Prov** App（iOS / Android）。
+2. 在扫码界面下方点击 **“I don't have a QR code”**（没有二维码）进入手动模式。
+3. 选择 **`PROBEX-XXXXXX`**，输入 PoP **`probex1234`**。
+4. 选择你的 2.4 GHz Wi-Fi 并输入密码，等待连接完成。
+
+### 方式 B：电脑端脚本配网（`tools/ble_provision.py`）
+
+1. 确保已安装 ESP-IDF 的 `test-specific` Python 依赖（包含 `bleak`、`protobuf`、`cryptography`，仅需执行一次）：
    ```sh
-   probex-cli --probe tcp://probex-xxxxxx.local:7799 probe-info
+   $IDF_PATH/install.sh --enable-test-specific
+   source $IDF_PATH/export.sh
    ```
-5. Wi-Fi 断线采用退避重连，保留已保存的凭证。**重新配网：** 长按 **BOOT** 按键（ESP32-C6 为 `GPIO 9`）约 3 秒，或在 USB Serial/JTAG 控制台输入 `wifi-reset`。
+2. 执行配网脚本（`--pop` 默认即为 `probex1234`，可省略）：
+   ```sh
+   python3 tools/ble_provision.py \
+     --name PROBEX-XXXXXX \
+     --ssid <你的2.4G_Wi-Fi名称> \
+     --pass <Wi-Fi密码>
+   ```
+   *(若自定义了 PoP，可额外传 `--pop <自定义PoP>`。)*
+
+### 获取实际 IP 并开始使用
+
+出于兼容性考虑，固件**默认关闭 mDNS**（如需开启，可在 `menuconfig` 中启用 `CONFIG_PROBEX_ENABLE_MDNS`）。配网成功后，可用以下任一方式获取实际 IPv4 地址：
+
+1. **查看串口（最直接）：** 连接到开发板的 **`USB`** 口（`115200` 波特率），配网成功会打印 `Connected! IP: x.x.x.x (tcp://x.x.x.x:7799)`，随时输入 `wifi-status` 也可查询。
+2. **查看路由器 DHCP 列表：** 搜索主机名 **`probex-xxxxxx`**（对应 BLE 名称小写，如 `PROBEX-023630` → `probex-023630`）。
+
+拿到 IP 后，用 `probex-host-tools` 验证连接：
+
+```sh
+probex-cli --probe tcp://<IP>:7799 probe-info
+```
+
+**重新配网：** 长按开发板 **BOOT** 按键（`GPIO 9`）约 3 秒，或在 **`USB`** 串口控制台输入 `wifi-reset`。Wi-Fi 临时断线会按指数退避自动重连，不会清空已保存凭证。
 
 ## 许可证与来源
 

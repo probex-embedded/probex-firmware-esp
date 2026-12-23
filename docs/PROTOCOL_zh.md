@@ -56,9 +56,15 @@ ESP32-C6 的 ARM `SWJ_PINS` 可控制时钟、模式/数据、JTAG TDI 和目标
 - 框架：乐鑫 `espressif/network_provisioning` + **NimBLE**（ESP-IDF v6.0 已移除旧版 `wifi_provisioning`）。
 - 安全模式：**Security 1**（Curve25519 密钥交换、AES-CTR 加密、PoP 校验）。
 - 广播名称：`PROBEX-XXXXXX`（取自 Wi-Fi STA MAC 后三字节）。
-- 默认 PoP：`px-xxxxxx`（可通过 `CONFIG_PROBEX_BLE_POP_CUSTOM` 自定义）。
+- 默认 PoP：**`probex1234`**（可通过 `CONFIG_PROBEX_BLE_POP_CUSTOM` 修改；留空则按 MAC 生成 `px-xxxxxx`）。
 - 服务 UUID：`b4df5a1c-3f6b-f4bf-ea4a-820304901a02`。
 - 配网成功后凭证保存至 NVS。当开启 `CONFIG_PROBEX_FREE_BLE_AFTER_PROV=y`（ESP32-C6 默认开启）时，自动释放 BLE 控制器与协议栈内存，提升可用堆并降低 2.4 GHz 共存抖动。
+- **电脑端配网脚本：** 在已激活 ESP-IDF 并安装 `test-specific` 依赖（`$IDF_PATH/install.sh --enable-test-specific`）的终端中执行：
+  ```sh
+  python3 tools/ble_provision.py --name PROBEX-XXXXXX --ssid <SSID> --pass <PASS>
+  ```
+- **手机 App 配网（ESP BLE Prov）：** 在扫码界面点击 **“I don't have a QR code”**，手动选择 `PROBEX-XXXXXX` 并输入 PoP `probex1234`。
+- **关于 BLE 显示的设备能力：** 官方 `ESP BLE Prov` App 仅展示配网协议能力（如 `wifi_scan`、`wifi_prov`、`sec1`），不展示 ProbeX 调试能力；调试能力请连上 TCP `7799` 后通过 `probe-info` 获取。
 
 ```mermaid
 sequenceDiagram
@@ -67,17 +73,23 @@ sequenceDiagram
     participant R as Wi-Fi 路由器
     participant H as probex-cli
     E->>E: NVS 无凭证 -> 启动 NimBLE 配网
-    U->>E: 连接 PROBEX-XXXXXX（Security 1 + PoP）
+    U->>E: 连接 PROBEX-XXXXXX（Security 1 + PoP: probex1234）
     U->>E: 下发 SSID 与密码
     E->>R: 发起 STA 关联与 DHCP
     R-->>E: 分配 IPv4 地址
     E->>E: 保存至 NVS，按需释放 BLE RAM
-    E->>E: 启动 mDNS (_probex._tcp:7799) 与 TCP :7799
-    H->>E: tcp://probex-xxxxxx.local:7799 (HELLO)
+    E->>E: 启动 TCP :7799（默认关闭 mDNS）
+    H->>E: tcp://<IP>:7799 (HELLO)
     E-->>H: 返回能力与缓冲区上限
 ```
 
-## 4. mDNS 服务发现
+## 4. IP 获取与可选 mDNS
+
+**mDNS 默认关闭**（`CONFIG_PROBEX_ENABLE_MDNS=n`）。配网成功后通过以下方式获取 IP：
+1. **`USB` 串口（`115200` 波特率）：** 查看 `Connected! IP: x.x.x.x` 日志，或随时输入 `wifi-status`。
+2. **路由器 DHCP 列表：** 查找主机名 `probex-xxxxxx`（如 `PROBEX-023630` → `probex-023630`）。
+
+若在 `menuconfig` 中开启 `CONFIG_PROBEX_ENABLE_MDNS=y`，设备会额外广播：
 
 | 字段 | 值 |
 | --- | --- |

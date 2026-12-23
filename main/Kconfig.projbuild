@@ -28,11 +28,19 @@ menu "ProbeX ESP Configuration"
     menu "Wi-Fi & BLE Provisioning"
 
         config PROBEX_BLE_POP_CUSTOM
-            string "Custom BLE provisioning Proof-of-Possession (empty = derive from MAC)"
-            default ""
+            string "BLE provisioning Proof-of-Possession (empty = derive from MAC)"
+            default "probex1234"
             help
-                When empty, the PoP is derived from the device MAC (printed on serial
-                console on first boot). Set a fixed string for bench testing if desired.
+                Shared default PoP used by ESP BLE Prov and tools/ble_provision.py.
+                Set to empty string to derive a per-device PoP from the Wi-Fi MAC
+                (printed on the USB Serial/JTAG console on first boot).
+
+        config PROBEX_ENABLE_MDNS
+            bool "Enable mDNS service advertisement (_probex._tcp)"
+            default n
+            help
+                Disabled by default. When enabled, advertises probex-xxxxxx.local
+                (_probex._tcp) after connecting to Wi-Fi.
 
         config PROBEX_FREE_BLE_AFTER_PROV
             bool "Release BLE controller/host RAM after Wi-Fi provisioning"

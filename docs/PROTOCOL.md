@@ -63,11 +63,17 @@ Supported debug clock steps:
   (`wifi_provisioning` was removed in ESP-IDF v6.0).
 - Security: **Security 1** (Curve25519 key exchange, AES-CTR encryption, PoP).
 - Advertising name: `PROBEX-XXXXXX` (last 3 bytes of Wi-Fi STA MAC).
-- Default PoP: `px-xxxxxx` (override with `CONFIG_PROBEX_BLE_POP_CUSTOM`).
+- Default PoP: **`probex1234`** (override with `CONFIG_PROBEX_BLE_POP_CUSTOM`; leave empty to derive `px-xxxxxx` from the MAC).
 - Service UUID: `b4df5a1c-3f6b-f4bf-ea4a-820304901a02`.
 - After provisioning completes, credentials are stored in NVS. When
   `CONFIG_PROBEX_FREE_BLE_AFTER_PROV=y` (default on ESP32-C6), BLE controller
   and host RAM are freed to maximize heap and eliminate 2.4 GHz coexistence jitter.
+- **Desktop CLI script:** From an activated ESP-IDF shell with `test-specific` dependencies installed (`$IDF_PATH/install.sh --enable-test-specific`):
+  ```sh
+  python3 tools/ble_provision.py --name PROBEX-XXXXXX --ssid <SSID> --pass <PASS>
+  ```
+- **Mobile app (`ESP BLE Prov`):** Tap **"I don't have a QR code"** on the QR scanner screen, select `PROBEX-XXXXXX`, and enter PoP `probex1234`.
+- **BLE capabilities note:** `ESP BLE Prov` displays provisioning protocol capabilities (`wifi_scan`, `wifi_prov`, `sec1`), not ProbeX debug capabilities. Query ProbeX capabilities over TCP `7799` via `probe-info`.
 
 ```mermaid
 sequenceDiagram
@@ -76,17 +82,23 @@ sequenceDiagram
     participant R as Wi-Fi Router
     participant H as probex-cli
     E->>E: No creds in NVS -> start NimBLE prov
-    U->>E: Connect PROBEX-XXXXXX (Security 1 + PoP)
+    U->>E: Connect PROBEX-XXXXXX (Security 1 + PoP: probex1234)
     U->>E: Send SSID + password
     E->>R: Associate STA & DHCP
     R-->>E: IPv4 address
     E->>E: Save NVS, optionally free BLE RAM
-    E->>E: Start mDNS (_probex._tcp:7799) & TCP :7799
-    H->>E: tcp://probex-xxxxxx.local:7799 (HELLO)
+    E->>E: Start TCP :7799 (mDNS disabled by default)
+    H->>E: tcp://<IP>:7799 (HELLO)
     E-->>H: Capabilities & limits
 ```
 
-## 4. mDNS Discovery
+## 4. Finding the IP & Optional mDNS
+
+**mDNS is disabled by default** (`CONFIG_PROBEX_ENABLE_MDNS=n`). After provisioning, locate the IP via:
+1. **`USB` serial console (`115200` baud):** read `Connected! IP: x.x.x.x` or run `wifi-status`.
+2. **Router DHCP client list:** look for hostname `probex-xxxxxx` (e.g. `PROBEX-023630` → `probex-023630`).
+
+If you enable `CONFIG_PROBEX_ENABLE_MDNS=y` in `menuconfig`, the firmware also advertises:
 
 | Field | Value |
 | --- | --- |
