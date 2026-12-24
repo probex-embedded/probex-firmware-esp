@@ -728,8 +728,23 @@ bool arm_dap_read_batch_matches(uint32_t hz, uint8_t ap)
     return s_mem_ap_open && !s_window_active && !s_mem_ap_write && s_mem_ap_hz == hz && s_mem_ap == ap;
 }
 
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+/* Only the engine task owns this posted-read pipeline. */
+static bool s_sample_dedic;
+static void sample_release(void)
+{
+    if (s_sample_dedic) {
+        probex_swd_sample_release();
+        s_sample_dedic = false;
+    }
+}
+#else
+static inline void sample_release(void) {}
+#endif
+
 static bool close_swd_batch(void (*release)(void))
 {
+    sample_release();
     if (!s_mem_ap_open)
         return true;
     bool restored = true;
@@ -943,6 +958,7 @@ probex_status_t arm_dap_sample_flush(uint8_t data[4])
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_flush(data);
+    sample_release();
     uint32_t value, ctrl_stat;
     if (!dap_word(DP_RDBUFF_R, &value) ||
         !dap_word(DP_CTRL_STAT_R, &ctrl_stat) || (ctrl_stat & 0xb2U))
@@ -956,6 +972,18 @@ probex_status_t arm_dap_sample_post(uint8_t *previous)
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_post(previous);
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* Switch only at the first DRW. A declined handoff keeps the whole
+     * group on SPI2. Never replay a failed posted read. */
+    if (!previous && s_mem_ap_hz == 20000000U && !s_sample_dedic)
+        s_sample_dedic = probex_swd_sample_acquire();
+    if (s_sample_dedic) {
+        if (probex_swd_sample_post(previous))
+            return PROBER_STATUS_OK;
+        sample_release();
+        return swd_fault();
+    }
+#endif
     uint32_t value;
     const bool ok = s_mem_ap_hz >= MEM_AP_FAST_SWD_MIN_HZ
         ? dap_burst(1U, NULL, (uint8_t *)&value)
@@ -971,6 +999,7 @@ probex_status_t arm_dap_sample_end(uint8_t ap, bool park)
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_end(ap);
+    sample_release();
     uint32_t value;
     /* Finish the posted CSW restore before releasing the SWD pins. */
     const bool restored = mem_ap_configure(ap, true) && dap_word(DP_RDBUFF_R, &value) &&

@@ -57,7 +57,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
 | `PROBEX_SWD_SPI_FAST` | `y` | Use the SPI2 FIFO directly. Disable to run ESP-IDF polling transactions. |
 | `PROBEX_SWD_BURST_IDLE` | `y` | With direct FIFO and combined ACK, prefix the next MEM-AP read request with the preceding read's two idle clocks. The last read retains its trailing idle. |
-| `PROBEX_SWD_DEDIC_READ` | `y` when available | Use dedicated GPIO for consecutive DRW reads at 20 MHz. Disable for the SPI2 baseline. |
+| `PROBEX_SWD_DEDIC_READ` | `y` when available | Use dedicated GPIO for consecutive DRW reads and fixed-address sampling at 20 MHz. Disable for the SPI2 baseline. |
 | `PROBEX_SWD_DEDIC_WRITE` | `y` with dedicated reads | Use dedicated GPIO for multiword DRW writes at 20 MHz. Disable to retain SPI2 writes alongside dedicated reads. |
 | `PROBEX_SWD_DIAGNOSTICS` | `n` | Keep SWD ACK counters and the first error in RAM for bench tests. |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
@@ -119,7 +119,9 @@ In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI co
 
 SPI2 supports SWD packets and raw sequences at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
 
-The dedicated GPIO path requires a fixed 160 MHz CPU, GPIO6/7, fast SPI2 and diagnostics off. SPI2 handles setup, single words, the first posted read, RDBUFF and sticky status. Only multiword DRW bursts switch the pads. If the handoff fails before a burst, SPI2 handles the whole burst. The IRAM assembly loops mask interrupts for up to four words, restore the saved MIE bit between groups and check cancellation before each group. Tail groups need no padding.
+The dedicated GPIO path requires a fixed 160 MHz CPU, GPIO6/7, fast SPI2 and diagnostics off. SPI2 handles setup, ordinary single-word accesses, the first posted read of a sequential burst, RDBUFF and sticky status. Multiword DRW bursts and fixed-address sampling switch the pads. If the handoff fails before a burst, SPI2 handles the whole burst. The IRAM assembly loops mask interrupts for up to four words, restore the saved MIE bit between groups and check cancellation before each group. Tail groups need no padding.
+
+For single-address 32-bit sampling at 20 MHz, both periodic requests and continuous streams disable address increment and acquire the pads once per group of posted reads. Each timestamp triggers one IRAM assembly read with its own interrupt guard. The probe discards the initial response, stores each subsequent response in the preceding record and returns to SPI2 for the final RDBUFF read. A failed transfer ends the group without replay. The requested period is a minimum interval. Use the returned timestamps to measure jitter and gaps from TCP backpressure.
 
 Reads assemble the previous sample while clocking the next bit and store only parity-checked words. Writes calculate parity during the request header. Only an OK ACK followed by turnaround enables the data phase. The probe sends 32 bits LSB first, parity and two low idle bits. An error stops the burst without replay because earlier writes may have taken effect. The write loop targets eight instruction slots per data bit. The 20 MHz waveform and 1 MB/s write throughput still need hardware validation.
 

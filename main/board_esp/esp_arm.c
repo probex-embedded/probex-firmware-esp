@@ -397,6 +397,26 @@ IRAM_ATTR bool esp_swd_dedic_active(void)
 {
     return s_link == ESP_ARM_SWD && !probex_transport_protocol_reset_pending();
 }
+
+IRAM_ATTR bool probex_swd_sample_acquire(void)
+{
+    return s_link == ESP_ARM_SWD && s_spi_swd_active && !s_swd_spi_fault && swd_dedic_begin();
+}
+
+IRAM_ATTR bool probex_swd_sample_post(uint8_t *previous)
+{
+    /* TAR stays fixed (CSW.AddrInc=Off). Use one checked 0x9f assembly
+     * transfer per timestamp, with MIE restored between samples. The first
+     * response belongs to the previous AP transaction, not this sample. */
+    uint32_t discard;
+    return swd_dedic_read_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                previous ? previous : (uint8_t *)&discard, 1U);
+}
+
+IRAM_ATTR void probex_swd_sample_release(void)
+{
+    swd_dedic_end();
+}
 #endif
 
 IRAM_ATTR bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)

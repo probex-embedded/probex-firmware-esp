@@ -16,6 +16,8 @@ def check(path, dedicated=False, write=False):
     if write:
         required.add("swd_dedic_write_burst")
     if dedicated:
+        required.update({"arm_dap_sample_post", "probex_swd_sample_post", "probex_swd_sample_acquire",
+                         "probex_swd_sample_release", "tunnel_arm_sample_poll"})
         # The pad handoff helpers can be inlined into probex_swd_mem_ap_burst.
         required.update({"swd_dedic_read_burst", "esp_swd_dedic_active", "probex_tcp_reset_pending"})
     with open(path, "rb") as stream:

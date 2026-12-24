@@ -653,6 +653,7 @@ static const probex_stream_ops_t sample_ops = {
 
 /* Acquire a bounded slice independently of TX readiness. Keep posted reads
  * within a slice so a stop or reset never inherits a pending RAM read. */
+PROBER_DEBUG_RAMFUNC
 bool tunnel_arm_sample_poll(void)
 {
     sample_stream_t *s = &s_sample;

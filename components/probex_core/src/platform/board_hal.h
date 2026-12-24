@@ -507,6 +507,11 @@ bool probex_swd_transfer(uint32_t hz, bool select_swd, uint8_t request, uint32_t
  * @return true when the burst completes. A failed write can leave a partial transfer.
  */
 bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data);
+/** Optional fixed-address SWD acceleration. A declined handoff issues no DRW.
+ * Each post returns the previous word. End before RDBUFF or any other access. */
+bool probex_swd_sample_acquire(void);
+bool probex_swd_sample_post(uint8_t *previous);
+void probex_swd_sample_release(void);
 /** Optional board fast path for an Arm RTT read window or an all-rate MEM-AP window.
  * The board implementation owns AP_TAR setup and the final RDBUFF drain.
  * @param[in] address Four-byte-aligned target address of the first word.
