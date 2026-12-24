@@ -30,16 +30,18 @@
 | `0x01` | RISC-V Debug | SBA、抽象寄存器/内存读写、Progbuf、触发器 |
 | `0x02` | Raw JTAG | 4 线 IEEE 1149.1 扫描（最高 **20 MHz**，PARLIO TX+RX DMA） |
 | `0x03` | Arm CoreSight | SWD（SPI2 3 线）与 JTAG-DP（PARLIO），最高 **20 MHz** |
-| `0x04` | WCH Direct | SDI（最高 **10 MHz**，RMT 80 MHz）与 RVSWD（请求最高 **1 MHz**，直连 GPIO） |
-| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1（直连 GPIO，请求最高 **1 MHz**） |
+| `0x04` | WCH Direct | SDI（参考频率最高 **10 MHz**，RMT）与 RVSWD（最高 **10 MHz**，SPI2） |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1（TCKC 最高 **10 MHz**，SPI2 + PCNT） |
 | `0x11` | 硬件 SPI2 | 原生 FSPI IO_MUX `x1`/`x2` GDMA 传输（已移除 QSPI） |
 | `0x80` | 私有 GPIO/复位 | 6 路逻辑 GPIO（`IO0`–`IO5`）+ `nRST` / `nTRST` |
 
 C6 的 SWD 短相位（最多 64 位）使用 SPI2 FIFO 轮询，普通 SPI 隧道 `0x11` 仍用 GDMA。SWD 用 80 MHz 时钟源选择不超过请求值的分频档。请求 3、6、12、15 MHz 时，标称 SWCLK 分别约为 2.963、5.714、11.429、13.333 MHz。其余 9 档可整除。档位表示传输期间的时钟频率，不含事务间隙。
 
-8 MHz 及以上，仅 RV DMI 和 Arm JTAG-DP 的专用扫描允许在满足最小空闲拍数后，在 Run-Test/Idle 多发 0～7 拍。典型 DMI 帧本身 46 拍，要求至少空闲 0、7、18 拍时，实际分别为 48、56、64 拍。Arm 单 TAP 的 40 拍不用补，另有一个 BYPASS 位时则从 41 补到 48。低速与原始 JTAG 均保持请求拍数，例如 raw 46 拍为 40 拍 DMA + 6 拍 GPIO。
+8 MHz 及以上，仅 RV DMI 和 Arm JTAG-DP 的专用扫描允许在满足最小空闲拍数后，在 Run-Test/Idle 多发 0～7 拍。典型 DMI 帧本身 46 拍，要求至少空闲 0、7、18 拍时，实际分别为 48、56、64 拍。Arm 单 TAP 的 40 拍不用补，另有一个 BYPASS 位时则从 41 补到 48。低速与原始 JTAG 均保持请求拍数。
 
-48 拍发送 48 字节波形，实际接收 6 字节 TDO，DMA 缓冲区容量按 32 位对齐到 8 字节；56 拍时则接收 7 字节、容量仍为 8。结束位置由有效长度决定，不由缓冲区容量决定。驱动回报字节数不符即失败，不重放。上述边沿和错误路径已在模型验证；实板仍需确认 GDMA 末尾不足一字的回报、TCK 数量和读回值，再评估吞吐。
+四线 JTAG 的 13 档时钟均可由 240 MHz 硬件分频得到。每个波形字节表示一个 TCK 周期。原始 46 拍扫描用一次 DMA 发送 46 拍，随后两个字节保持 TCK 为低。仅在采集时，探针为接收器内部补足最后一个字节，返回前清除多余位。目标只看到 46 个上升沿。单拍 GPIO 操作和 DMA 块之间的间隔不计入标称频率。
+
+48 拍和 56 拍分别接收 6 和 7 字节 TDO，DMA 缓冲区容量均按 32 位对齐到 8 字节。驱动回报的长度必须与有效接收长度一致，否则本次扫描失败，固件不会重发。
 
 普通读取（`0x12`）、流式读取（`0x15`）和显式 SBA 读取（`0x27`）按可重复读取的 RAM 处理。对齐的 32 位 SBA 读和 RTT 环形缓冲区的连续 RAM 段可使用[多帧 DMA](DEVELOPMENT_zh.md#risc-v-连续-ram-读取)。探针没有目标内存映射，MMIO、FIFO 和读清寄存器请使用精确 SBA（宽度标志 `0x80`）。写入、精确操作和周期采样沿用原路径。
 
@@ -51,8 +53,8 @@ ESP32-C6 的 ARM `SWJ_PINS` 可控制时钟、模式/数据、JTAG TDI 和目标
 
 可选调试时钟请求值（非实测保证）：
 - **JTAG / Arm JTAG / Arm SWD：** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz`（**13 档**）
-- **cJTAG / RVSWD（直连 `DATA_nOE = -1`）：** `100 kHz, 500 kHz, 1 MHz`（**3 档**）
-- **WCH SDI：** `100 kHz, 500 kHz, 1–10 MHz`（**12 档**）
+- **cJTAG / RVSWD（直连 `DATA_nOE = -1`）：** `100 kHz, 500 kHz, 1, 2, 4, 5, 8, 10 MHz`（**8 档**）。表中为 SPI2 事务内时钟。关闭 `PROBEX_TWOWIRE_SPI` 后仅支持前三档。
+- **WCH SDI：** `100 kHz, 500 kHz, 1–10 MHz`（**12 档**）。每个常规时隙为 12 个参考周期，开漏上升时间会限制实际可用档位。
 - **硬件 SPI2（`0x11`）：** `50 kHz – 80 MHz`（请求值为上限，选择不超限的分频档位，按整数 Hz 回报）
 
 ## 3. 蓝牙 LE 配网（BLE Provisioning）

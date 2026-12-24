@@ -173,6 +173,11 @@ bool probex_tcp_reset_pending(void)
     return reset_requested;
 }
 
+const atomic_bool *probex_tcp_reset_flag(void)
+{
+    return &reset_requested;
+}
+
 bool probex_tcp_take_reset(void)
 {
     if (!reset_requested)

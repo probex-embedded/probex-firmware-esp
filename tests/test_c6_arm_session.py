@@ -79,9 +79,12 @@ static debug_transport_status_t s_transport;static bool s_emergency_disabled;
 #define debug_transport_get_status() s_transport
 #define debug_transport_drive_allowed(g) (s_transport.configured && s_transport.generation==(g))
 static int inits, deinits, clocks_sent, resets_seen, id_reads, mux_to_gpio, mux_back, transfers;
-static bool bad_id;
+static bool bad_id, fail_init;
 static const uint32_t idcode=0x4ba00477;
-static int init_unit(esp_parlio_wire_t*p){assert(!mask);++inits;p->initialized=true;p->gpio=false;return 1;}
+static int init_unit(esp_parlio_wire_t*p){
+ assert(!mask);if(fail_init)return 0;
+ ++inits;p->initialized=true;p->gpio=false;return 1;
+}
 static void deinit_unit(esp_parlio_wire_t*p){assert(!mask);assert(p->initialized);++deinits;p->initialized=false;}
 #undef esp_parlio_wire_init
 #undef esp_parlio_wire_deinit
@@ -187,6 +190,22 @@ int main(void){
  unsigned base=inits;assert(jtag_gpio_acquire(1000000,false)&&inits==base+1);
  assert(probex_wire_jtag_prepare(2000000)&&inits==base+2);
  debug_transport_release();assert(inits==deinits);
+ /* Low rates use the same hardware clock. Only a failed acquisition
+  * at 1 MHz or below may fall back to bit-banging. */
+ const unsigned slow[]={0,100000,500000,1000000};
+ for(unsigned i=0;i<sizeof slow/sizeof slow[0];i++){
+   unsigned before=inits;
+   assert(probex_wire_jtag_prepare(slow[i]) && s_use_parlio && inits==before+1);
+   assert(s_clock_hz==(slow[i]?slow[i]:100000));
+   assert(esp_jtag_execute(pairbuf,NULL,32) && !s_parlio.gpio);
+   esp_jtag_release();
+   fail_init=true;
+   assert(probex_wire_jtag_prepare(slow[i]) && !s_use_parlio);
+   assert(esp_jtag_execute(pairbuf,NULL,32));
+   esp_jtag_release();fail_init=false;
+ }
+ fail_init=true;assert(!probex_wire_jtag_prepare(2000000) && !s_active);
+ assert(inits==deinits);
  puts("C6 protocol entry: ARM chain attach/IDCODE/DP power, reattach, bad ID, DFP JTAG, SWJ and RV shared PHY passed");
 }
 """

@@ -88,7 +88,8 @@ int main(void){
  reset(20000000,41,0,0);
  uint8_t raw[12]={0}, out[6];
  pack_sym(raw,0,0,1);pack_sym(raw,43,0,1);pack_sym(raw,44,0,1);
- assert(esp_jtag_execute(raw,out,46));check(46,1);assert(gpio_edges==6 && tx_bytes==40);
+ assert(esp_jtag_execute(raw,out,46));check(46,1);
+ assert(!gpio_edges && tx_bytes==48 && expected_rx==6 && !(out[5]&0xc0));
  /* Board registers the SBA word hook, not a speculative write burst.
   * Every request+address bit is inspected by the virtual target. */
  jtag_dmi_stream_backend_t backend;

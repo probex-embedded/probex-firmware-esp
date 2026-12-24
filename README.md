@@ -20,8 +20,8 @@ All ProbeX profiles are enabled for the default direct-wired C6 image. The clock
 | `0x01` | RISC-V Debug | SBA, abstract commands, program buffer, triggers. [PARLIO bursts](docs/DEVELOPMENT.md#risc-v-ram-reads) for contiguous 32-bit RAM reads at ≥8 MHz |
 | `0x02` | Raw 4-wire JTAG | Up to 20 MHz requested (PARLIO + exact GPIO control sequences) |
 | `0x03` | Arm CoreSight (SWD & JTAG) | Up to 20 MHz requested (polled SPI2 FIFO for 3-wire SWD / PARLIO JTAG) |
-| `0x04` | WCH Direct (SDI / RVSWD) | SDI reference up to 10 MHz (RMT) · RVSWD up to 1 MHz (direct GPIO) |
-| `0x05` | Raw cJTAG (OScan1) | Up to 1 MHz requested (direct GPIO) |
+| `0x04` | WCH Direct (SDI / RVSWD) | SDI reference up to 10 MHz (RMT) · RVSWD up to 10 MHz (SPI2) |
+| `0x05` | Raw cJTAG (OScan1) | TCKC up to 10 MHz (SPI2 + PCNT) |
 | `0x11` | Hardware SPI2 + GDMA | `x1`/`x2` DMA on native FSPI IO_MUX (QSPI removed) |
 | `0x80` | Logical GPIO & Reset | 6 logical GPIOs (`IO0`–`IO5`) + open-drain `nRST`/`nTRST` |
 

@@ -76,8 +76,8 @@
 | **RISC-V 与 Arm JTAG** | **20 MHz** | PARLIO TX 数据位 + RX（每 TCK 两个 TX 采样），短尾 GPIO；常见 DMI/DAP 可单笔传 40/48/56/64 拍 | 否 |
 | **Arm SWD** | **20 MHz** | SPI2 FIFO（轮询，无 DMA） 3 线半双工（`FSPICLK=6`、`FSPID=7` 原生 IO_MUX） | 否 |
 | **WCH SDI** | **10 MHz** | RMT TX+RX 开漏（`PLL_F80M`，12.5 ns/tick） | 否 |
-| **WCH RVSWD** | **1 MHz** | 直连 GPIO | 否 |
-| **cJTAG（OScan1）** | **1 MHz** | 直连 GPIO | 否 |
+| **WCH RVSWD** | **10 MHz** | SPI2 | 否 |
+| **cJTAG（OScan1）** | **10 MHz** | SPI2 + PCNT | 否 |
 | **硬件 SPI2（`0x11`）** | `x1`/`x2` 最高 80 MHz 规格 | SPI2 + GDMA（`6/7/2`，`CS#=18`） | 否 |
 
 > **验证状态：** 表中均为请求/参考频率，不代表实测保证。当前固定 3.3 V，未实现 VTref 测量或电平转换，仅连接 3.3 V 目标。上限需进行实际波形、信号完整性和目标板联调。
