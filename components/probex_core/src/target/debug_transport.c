@@ -512,7 +512,8 @@ bool debug_transport_jtag_execute(const uint8_t *cycles, uint8_t *tdo, size_t bi
 {
     bool ok;
 
-    if (probex_core1_abort_pending() || !s_transport.configured || s_emergency_disabled || (cycles == NULL) || (tdo == NULL) || (bit_count == 0U)) {
+    if (probex_core1_abort_pending() || !s_transport.configured || s_emergency_disabled ||
+        !cycles || !bit_count || (!tdo && s_transport.type != DEBUG_TRANSPORT_JTAG_GPIO)) {
         return false;
     }
 

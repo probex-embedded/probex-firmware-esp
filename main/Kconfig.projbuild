@@ -25,6 +25,25 @@ menu "ProbeX ESP Configuration"
             Pin the ProbeX protocol and wire-driving task to Core 1 on dual-core
             chips to isolate timing from Wi-Fi/BLE ISRs on Core 0.
 
+    choice PROBEX_JTAG_RAM_BURST
+        prompt "Maximum PARLIO frames per RISC-V RAM read burst"
+        default PROBEX_JTAG_RAM_BURST_2
+        help
+            Batch only the middle of repeatable 32-bit SBA reads over
+            four-wire JTAG at 8 MHz or faster. Each group finishes before
+            firmware can inspect ACKs or stop for cancellation. Use single
+            frames for comparison and qualify larger groups on the target.
+
+        config PROBEX_JTAG_RAM_BURST_1
+            bool "Single frames"
+        config PROBEX_JTAG_RAM_BURST_2
+            bool "2 frames"
+        config PROBEX_JTAG_RAM_BURST_4
+            bool "4 frames"
+        config PROBEX_JTAG_RAM_BURST_8
+            bool "8 frames"
+    endchoice
+
     menu "Wi-Fi & BLE Provisioning"
 
         config PROBEX_BLE_POP_CUSTOM

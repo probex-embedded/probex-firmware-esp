@@ -162,7 +162,7 @@ bool jtag_gpio_sequence(const uint8_t *tdi, uint8_t *tdo, size_t bit_count, bool
 PROBER_DEBUG_RAMFUNC
 bool jtag_gpio_execute(const uint8_t *cycles, uint8_t *tdo, size_t bit_count)
 {
-    if (!s_jtag.acquired || (cycles == NULL) || (tdo == NULL) || (bit_count == 0U)) {
+    if (!s_jtag.acquired || (cycles == NULL) || (bit_count == 0U)) {
         return false;
     }
     return probex_board_jtag_execute(cycles, tdo, bit_count, s_jtag.half_period_cycles, s_jtag.profile_clock_hz);

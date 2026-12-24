@@ -70,6 +70,14 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
    - **Hot-path tuning:** `WIFI_PS_NONE` after BLE provisioning ends, direct FreeRTOS task notification wake (`xTaskNotifyGive`), `w1ts`/`w1tc` bank-0 GPIO helpers.
 2. **Next (Hardware Bring-Up & Optimization):**
    - Scope-verify edge alignment, 20 MHz signal integrity, and real-target attach across all transports.
-   - Add accelerated `sba_burst` / `rtt_read` / `periodic_batch` streaming over PARLIO/SPI2 DMA.
+   - Qualify SBA read bursts on hardware. Dedicated `rtt_read` and `periodic_batch` callbacks remain unbound.
 
 C6 PARLIO TX encodes TDI/TMS/TCK on three data lanes (two TX samples per TCK). RX uses actual TCK; exact GPIO control and tail sequences may be slower than the requested wire clock. The 64-bit protocol timestamp scales monotonic microseconds by nominal CPU frequency (1 µs resolution); GPIO timing still uses the native 32-bit cycle counter. CLI BLE provisioning requires the activated ESP-IDF environment and the test-specific Python dependencies (`install.sh --enable-test-specific`, then source export.sh again).
+
+### RISC-V RAM reads
+
+In `idf.py menuconfig`, open **ProbeX ESP Configuration → Maximum PARLIO frames per RISC-V RAM read burst**. Choose 1 for single scans, 2 (default), 4 or 8. Use 1 as a baseline and qualify higher settings with the same target, clock and Wi-Fi load.
+
+For four-wire JTAG at 8–20 MHz, the probe can combine consecutive SBDATA0 reads in the middle of an incrementing 32-bit RAM transfer. It prepares one waveform and reuses it for each group. A frame occupies 48, 56 or 64 clocks including the target's minimum idle and backoff. Longer delays and a single leftover word use the ordinary scanner. The 20 MHz path still protects up to three initial responses. The probe checks each group before issuing another, drains the pending response, checks SBCS and disables read-on-data before collecting the final prefetched word.
+
+Run `python3 tests/test_c6_dmi_burst.py` to exercise all four settings. For 64 words at 20 MHz and two idle clocks, the simulated data scans use 64, 35, 21 and 14 TX/RX pairs respectively. The model substitutes single scans for protected responses and mocks SBA setup and cleanup. Measure target throughput, BUSY frequency and cancellation latency separately. A cancellation can arrive while a complete group is already on the wire.

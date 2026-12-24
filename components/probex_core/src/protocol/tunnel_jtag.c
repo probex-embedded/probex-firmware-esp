@@ -373,13 +373,17 @@ static probex_status_t handle_sequence(const tunnel_frame_t *request, tunnel_rep
     /* Fully captured, byte-aligned records already match the reply layout. */
     if (total_bits != 0U) {
         uint8_t *tdo = capture_directly ? &reply->body[0] : g_tunnel_workspace.jtag.tdo;
+        /* Only pure four-wire writes may skip RX. Mixed records still need
+         * a complete capture because the reply uses absolute bit offsets. */
+        if (reply_size == 0U && transport.type == DEBUG_TRANSPORT_JTAG_GPIO)
+            tdo = NULL;
         const bool ok = debug_transport_jtag_execute(g_tunnel_workspace.jtag.cycles.bytes, tdo, total_bits);
         if (!ok) {
             return reply_status(reply, JTAG_OP_SEQUENCE, PROBER_STATUS_NOT_CONFIGURED);
         }
     }
 
-    if (!capture_directly) {
+    if (!capture_directly && reply_size != 0U) {
         offset = 1U;
         size_t cycle_index = 0U;
         reply_size = 0U;

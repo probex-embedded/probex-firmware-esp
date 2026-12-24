@@ -17,7 +17,7 @@ All ProbeX profiles are enabled for the default direct-wired C6 image. The clock
 | Tunnel | Function | Notes |
 | --- | --- | --- |
 | `0x00` | Control, discovery, reset | Standard ProbeX V2.0 control plane |
-| `0x01` | RISC-V Debug | SBA, abstract commands, program buffer, triggers; 46-clock DMI with no required idle uses one 48-clock PARLIO transfer at ≥8 MHz |
+| `0x01` | RISC-V Debug | SBA, abstract commands, program buffer, triggers. [PARLIO bursts](docs/DEVELOPMENT.md#risc-v-ram-reads) for contiguous 32-bit RAM reads at ≥8 MHz |
 | `0x02` | Raw 4-wire JTAG | Up to 20 MHz requested (PARLIO + exact GPIO control sequences) |
 | `0x03` | Arm CoreSight (SWD & JTAG) | Up to 20 MHz requested (polled SPI2 FIFO for 3-wire SWD / PARLIO JTAG) |
 | `0x04` | WCH Direct (SDI / RVSWD) | SDI reference up to 10 MHz (RMT) · RVSWD up to 1 MHz (direct GPIO) |

@@ -68,6 +68,28 @@ void probex_spi_close(uint8_t id)
 
 void probex_spi_close_all(void) { probex_spi_close(0U); }
 
+/* IDF rounds to the nearest rate. The tunnel supplies an upper bound.
+ * C6 has a 1..16 prescaler, a 2..64 main divider and a bypass for 80 MHz.
+ * Below 78.125 kHz, even the maximum divider needs a slower source. */
+static uint32_t spi_rate_at_most(uint32_t limit, spi_clock_source_t *source)
+{
+    const uint32_t pll = 80000000U;
+    const bool slow = limit < pll / (16U * 64U);
+    const uint32_t hz = slow ? CONFIG_XTAL_FREQ * 1000000U : pll;
+    *source = slow ? SPI_CLK_SRC_XTAL : SPI_CLK_SRC_PLL_F80M;
+    if (limit >= hz) return hz;
+
+    const uint32_t min_div = (hz + limit - 1U) / limit;
+    uint32_t best = 0;
+    for (unsigned pre = 1; pre <= 16; ++pre) {
+        const unsigned n = (min_div + pre - 1U) / pre;
+        if (n < 2 || n > 64) continue;
+        const unsigned div = n * pre;
+        if (!best || div < best) best = div;
+    }
+    return best ? hz / best : 0U;
+}
+
 probex_status_t probex_spi_open(uint8_t id, uint32_t requested_hz, uint8_t mode)
 {
     if (id >= probex_spi_count() || mode > 3U || requested_hz < PROBEX_SPI_MIN_HZ || requested_hz > PROBEX_SPI_MAX_HZ) {
@@ -76,6 +98,9 @@ probex_status_t probex_spi_open(uint8_t id, uint32_t requested_hz, uint8_t mode)
     if (probex_pin_require(PROBEX_PIN_SPI) != PROBER_STATUS_OK) {
         return PROBER_STATUS_RESOURCE_CONFLICT;
     }
+    spi_clock_source_t source;
+    const uint32_t target_hz = spi_rate_at_most(requested_hz, &source);
+    if (!target_hz) return PROBER_STATUS_INVALID_ARGUMENT;
     probex_spi_close(0U);
 
     esp_fast_gpio_setup_bidir(ESP_PIN_TDI, true, true); /* CS# idle high */
@@ -95,7 +120,8 @@ probex_status_t probex_spi_open(uint8_t id, uint32_t requested_hz, uint8_t mode)
 
     spi_device_interface_config_t devcfg = {
         .mode = mode,
-        .clock_speed_hz = (int)requested_hz,
+        .clock_source = source,
+        .clock_speed_hz = (int)target_hz,
         .spics_io_num = -1,
         .queue_size = 1,
         .flags = SPI_DEVICE_HALFDUPLEX | SPI_DEVICE_NO_DUMMY,
@@ -118,11 +144,12 @@ probex_status_t probex_spi_open(uint8_t id, uint32_t requested_hz, uint8_t mode)
     s_bus_open = true;
     s_mode = mode;
     int actual_khz = 0;
-    if (spi_device_get_actual_freq(s_dev, &actual_khz) == ESP_OK && actual_khz > 0) {
-        s_clock_hz = (uint32_t)actual_khz * 1000U;
-    } else {
-        s_clock_hz = requested_hz;
+    if (spi_device_get_actual_freq(s_dev, &actual_khz) != ESP_OK ||
+        actual_khz != (int)(target_hz / 1000U)) {
+        probex_spi_close(0U);
+        return PROBER_STATUS_IO_FAULT;
     }
+    s_clock_hz = target_hz;
     return PROBER_STATUS_OK;
 }
 

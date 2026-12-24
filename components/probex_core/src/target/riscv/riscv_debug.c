@@ -3256,7 +3256,7 @@ probex_status_t riscv_debug_read_memory(uint64_t address, uint8_t access_size, u
     }
     /* Avoid entering the SBA image solely to reject an unsupported method. */
     status = (g_rd_debug.info.capabilities & RISCV_DEBUG_CAP_MEMORY_SBA) != 0U
-                 ? rd_sba_read_memory(address, access_size, data, length)
+                 ? rd_sba_read_memory(address, access_size, data, length, true)
                  : PROBER_STATUS_UNAVAILABLE;
     /* The debug module's system-bus master cannot reach every address the hart
      * can (core-private blocks such as MCHTMR answer SBERROR=bad address), and
@@ -3321,9 +3321,16 @@ probex_status_t riscv_debug_read_memory_sba(uint64_t address, uint8_t access_siz
 {
     probex_status_t status = rd_validate_sba_memory_request(address, access_size, data, length);
 
-    return (status == PROBER_STATUS_OK) ? rd_sba_read_memory(address, access_size, data, length) : status;
+    return (status == PROBER_STATUS_OK) ? rd_sba_read_memory(address, access_size, data, length, false) : status;
 }
 
+
+PROBER_DEBUG_RAMFUNC
+probex_status_t riscv_debug_read_ram_sba32(uint64_t address, uint8_t *data, size_t length)
+{
+    const probex_status_t status = rd_validate_sba_memory_request(address, 4U, data, length);
+    return status == PROBER_STATUS_OK ? rd_sba_read_memory(address, 4U, data, length, true) : status;
+}
 
 PROBER_DEBUG_RAMFUNC
 probex_status_t riscv_debug_read_rtt_metadata(uint64_t address, uint8_t *data, size_t length)
@@ -3352,7 +3359,7 @@ probex_status_t riscv_debug_read_rtt_metadata(uint64_t address, uint8_t *data, s
         }
         status = data ? rd_validate_memory_range(address, 4U, length, RISCV_DEBUG_MAX_MEMORY_TRANSFER) : PROBER_STATUS_INVALID_ARGUMENT;
         if (status == PROBER_STATUS_OK) {
-            status = rd_sba_read_memory(address, 4U, data, length);
+            status = rd_sba_read_memory(address, 4U, data, length, false);
         }
     } else if (status == PROBER_STATUS_OK) {
         status = riscv_debug_read_memory_sba(address, 4U, data, length);
@@ -4190,7 +4197,7 @@ static probex_status_t sample_memory_block_once(uint64_t address, uint8_t *data,
         if (width == preferred) {
             chunk = remaining - (remaining % width);
         }
-        status = rd_sba_read_memory(current_address, width, &data[offset], chunk);
+        status = rd_sba_read_memory(current_address, width, &data[offset], chunk, false);
         if (status != PROBER_STATUS_OK) {
             return status;
         }
@@ -4266,7 +4273,7 @@ probex_status_t riscv_debug_sample_memory_block_sba(const riscv_debug_memory_blo
 
         probex_store_le64(record, probex_get_mcycle());
         status = (plan->access_size == 0U) ? sample_memory_block_once(plan->transfer_address, &record[16], plan->transfer_length) :
-                                             rd_sba_read_memory(plan->transfer_address, plan->access_size, &record[16], plan->transfer_length);
+                                             rd_sba_read_memory(plan->transfer_address, plan->access_size, &record[16], plan->transfer_length, false);
         probex_store_le64(&record[8], probex_get_mcycle());
         if (status != PROBER_STATUS_OK) {
             return status;

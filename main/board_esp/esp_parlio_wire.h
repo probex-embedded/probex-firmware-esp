@@ -16,13 +16,35 @@
 /* Soft RX delimiter lengths, not separate GDMA descriptor rings. */
 #define WIRE_DENSE_MAX 128U
 #define WIRE_DENSE_COUNT ((WIRE_DENSE_MAX - WIRE_MIN_CLOCKS) / 8U + 1U)
-#define WIRE_LENGTHS (WIRE_DENSE_COUNT + 2U)
 #define WIRE_MAX_CLOCKS 512U
+
+#if defined(CONFIG_PROBEX_JTAG_RAM_BURST_8)
+#define WIRE_DMI_MAX_FRAMES 8U
+#elif defined(CONFIG_PROBEX_JTAG_RAM_BURST_4)
+#define WIRE_DMI_MAX_FRAMES 4U
+#elif defined(CONFIG_PROBEX_JTAG_RAM_BURST_1)
+#define WIRE_DMI_MAX_FRAMES 1U
+#else
+#define WIRE_DMI_MAX_FRAMES 2U
+#endif
+
+/* Two 48/56/64-clock frames already fit the dense table. Larger
+ * groups must also have an exact EOF, with no split inside a frame. */
+static const uint16_t wire_long_clocks[] = {
+    256U, WIRE_MAX_CLOCKS,
+#if WIRE_DMI_MAX_FRAMES >= 4
+    192U, 224U,
+#endif
+#if WIRE_DMI_MAX_FRAMES >= 8
+    384U, 448U,
+#endif
+};
+#define WIRE_LENGTHS (WIRE_DENSE_COUNT + sizeof(wire_long_clocks) / sizeof(wire_long_clocks[0]))
 
 static inline unsigned wire_block_clocks(unsigned index)
 {
     return index < WIRE_DENSE_COUNT ? WIRE_MIN_CLOCKS + index * 8U
-           : index == WIRE_DENSE_COUNT ? 256U : WIRE_MAX_CLOCKS;
+           : wire_long_clocks[index - WIRE_DENSE_COUNT];
 }
 
 /* Use the largest prebuilt block. For example 520 TCK costs one 512 DMA
@@ -31,6 +53,12 @@ static inline unsigned wire_block_index(unsigned remaining)
 {
     unsigned n = remaining & ~7U;
     if (n >= WIRE_MAX_CLOCKS) return WIRE_DENSE_COUNT + 1U;
+#if WIRE_DMI_MAX_FRAMES >= 4
+    if (n > WIRE_DENSE_MAX) {
+        for (unsigned i = WIRE_DENSE_COUNT + 2U; i < WIRE_LENGTHS; ++i)
+            if (wire_block_clocks(i) == n) return i;
+    }
+#endif
     if (n >= 256U) return WIRE_DENSE_COUNT;
     if (n > WIRE_DENSE_MAX) n = WIRE_DENSE_MAX;
     return (n - WIRE_MIN_CLOCKS) / 8U;
@@ -152,6 +180,51 @@ static inline void wire_select_gpio(esp_parlio_wire_t *w, bool gpio)
     w->gpio=gpio;
 }
 
+/* Four packed TDI/TMS pairs become four bytes with low and high TCK.
+ * The waveform starts 6144 bytes into a 64-byte aligned allocation. */
+static inline void wire_prepare_wave(esp_parlio_wire_t *w, const uint8_t *symbols, unsigned n)
+{
+    _Static_assert((ESP_PARLIO_MAX_BYTES + ESP_PARLIO_MAX_BYTES/2) % 4U == 0,
+                   "PARLIO waveform offset must be word aligned");
+    uint8_t *wave = __builtin_assume_aligned(w->wave, 4);
+    for (unsigned k = 0; k < n; k += 4U) {
+        uint32_t v = symbols[k / 4U];
+        v = (v | (v << 12)) & 0x000f000fU;
+        v = (v | (v << 6)) & 0x03030303U;
+        v = v | (v << 4) | 0x40404040U;
+        memcpy(wave + k, &v, 4);
+    }
+}
+
+/* The caller owns the wire. On success wave may be submitted again and
+ * samples remains valid until the next receive. On failure both may be gone. */
+static inline bool wire_dma_block(esp_parlio_wire_t *w, unsigned i, bool capture, uint32_t idle)
+{
+    if (probex_transport_protocol_reset_pending()) return false;
+    const unsigned n = wire_block_clocks(i);
+    const unsigned eof_bytes = n / 8U;
+    wire_select_gpio(w, false);
+    if (capture) {
+        parlio_receive_config_t cfg = {.delimiter = w->delim[i]};
+        w->received = 0;
+        /* For 48 clocks use 6-byte EOF and 8-byte GDMA capacity. */
+        const unsigned capacity = (eof_bytes + 3U) & ~3U;
+        if (parlio_rx_unit_receive(w->rx, w->samples, capacity, &cfg) != ESP_OK ||
+            parlio_rx_soft_delimiter_start_stop(w->rx, w->delim[i], true) != ESP_OK) goto fail;
+    }
+    const parlio_transmit_config_t cfg = {.idle_value = idle & 3U};
+    if (parlio_tx_unit_transmit(w->tx, w->wave, n * 8U, &cfg) != ESP_OK ||
+        parlio_tx_unit_wait_all_done(w->tx, 50) != ESP_OK) goto fail;
+    if (capture && (parlio_rx_unit_wait_all_done(w->rx, 50) != ESP_OK || w->received != eof_bytes ||
+                    parlio_rx_soft_delimiter_start_stop(w->rx, w->delim[i], false) != ESP_OK)) goto fail;
+    return true;
+fail:
+    /* Prevent further target edges. Never retry a partial scan. */
+    wire_select_gpio(w, true);
+    esp_parlio_wire_deinit(w);
+    return false;
+}
+
 /* No invented clocks: the target sees 'clocks' rising edges, including
  * non-byte TAP control traffic. A failed DMA transfer is never replayed. */
 static inline bool esp_parlio_wire_xfer(esp_parlio_wire_t *w, size_t clocks,
@@ -161,37 +234,11 @@ static inline bool esp_parlio_wire_xfer(esp_parlio_wire_t *w, size_t clocks,
         return false;
     size_t pos=0;
     while (clocks-pos >= WIRE_MIN_CLOCKS) {
-        if (probex_transport_protocol_reset_pending()) return false;
         const unsigned i = wire_block_index((unsigned)(clocks - pos));
         const unsigned n = wire_block_clocks(i);
-        const unsigned eof_bytes = n / 8U;
-        wire_select_gpio(w,false);
-        /* Spread four packed TDI/TMS pairs to four bytes, then add each
-         * high phase. C6 is little endian; memcpy is safe at any alignment. */
-        for (size_t k=0; k<n; k+=4) {
-            uint32_t v=w->tx_buf[(pos+k)/4];
-            v=(v | (v<<12)) & 0x000f000fU;
-            v=(v | (v<<6)) & 0x03030303U;
-            v=v | (v<<4) | 0x40404040U;
-            memcpy(w->wave+k,&v,4);
-        }
-        if (capture) {
-            parlio_receive_config_t cfg={.delimiter=w->delim[i]};
-            w->received=0;
-            /* The peripheral counts TDO bytes; C6 GDMA mounts whole words.
-             * For 48 clocks: 6-byte EOF, 8-byte capacity, never 64 TCK. */
-            const unsigned capacity = (eof_bytes + 3U) & ~3U;
-            if (parlio_rx_unit_receive(w->rx,w->samples,capacity,&cfg) != ESP_OK ||
-                parlio_rx_soft_delimiter_start_stop(w->rx,w->delim[i],true) != ESP_OK) goto fail;
-        }
-        const parlio_transmit_config_t cfg={.idle_value=idle & 3U};
-        if (parlio_tx_unit_transmit(w->tx,w->wave,n*8,&cfg) != ESP_OK ||
-            parlio_tx_unit_wait_all_done(w->tx,50) != ESP_OK) goto fail;
-        if (capture) {
-            if (parlio_rx_unit_wait_all_done(w->rx,50) != ESP_OK || w->received != eof_bytes ||
-                parlio_rx_soft_delimiter_start_stop(w->rx,w->delim[i],false) != ESP_OK) goto fail;
-            memcpy(w->rx_buf + pos/8,w->samples,eof_bytes);
-        }
+        wire_prepare_wave(w, w->tx_buf + pos / 4U, n);
+        if (!wire_dma_block(w, i, capture, idle)) return false;
+        if (capture) memcpy(w->rx_buf + pos / 8U, w->samples, n / 8U);
         pos+=n;
     }
     if (pos<clocks) {
@@ -210,10 +257,5 @@ static inline bool esp_parlio_wire_xfer(esp_parlio_wire_t *w, size_t clocks,
         }
     }
     return true;
-fail:
-    /* Prevent further target edges; never retry a partial scan. */
-    wire_select_gpio(w,true);
-    esp_parlio_wire_deinit(w);
-    return false;
 }
 #endif

@@ -494,7 +494,7 @@ static probex_status_t rtt_ring_sba_read(uint64_t buffer, uint32_t capacity, uin
     }
     /* RTT buffers are RAM. Limit the aligned read of each wrapped segment
      * to the descriptor's ring, then return only the bytes requested. */
-    const probex_status_t status = riscv_debug_read_memory_sba(buffer + start, 4U, g_tunnel_workspace.memory, span);
+    const probex_status_t status = riscv_debug_read_ram_sba32(buffer + start, g_tunnel_workspace.memory, span);
     if (status == PROBER_STATUS_OK) {
         memcpy(data, g_tunnel_workspace.memory + prefix, length);
     }
@@ -512,7 +512,7 @@ static probex_status_t rtt_ring_sba_read_segment(uint64_t buffer, uint32_t capac
         return PROBER_STATUS_OK;
     }
     if ((((buffer + offset) | length) & 3U) == 0U) {
-        return riscv_debug_read_memory_sba(buffer + offset, 4U, data, length);
+        return riscv_debug_read_ram_sba32(buffer + offset, data, length);
     }
     return rtt_ring_sba_read(buffer, capacity, offset, data, length);
 }
@@ -998,7 +998,8 @@ probex_status_t trv_handle_memory(const tunnel_frame_t *request, tunnel_reply_t 
             status = riscv_debug_packet_sba32(address, data, NULL, data_length);
 #endif
         } else if (sba) {
-            status = riscv_debug_read_memory_sba(address, width, data, data_length);
+            status = width == 4U ? riscv_debug_read_ram_sba32(address, data, data_length)
+                                 : riscv_debug_read_memory_sba(address, width, data, data_length);
         } else {
             status = riscv_debug_read_memory(address, width, data, data_length);
         }

@@ -47,6 +47,10 @@ At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0�
 
 A 48-TCK block transmits 48 waveform bytes and captures 6 TDO bytes in an 8-byte DMA buffer (capacity rounded to a whole 32-bit word) (56 TCK: 7 in 8). The delimiter ends capture at 6 or 7, not at buffer capacity; any other completion count fails the scan without replay. The edge model verifies these cases. On a real C6, check the final partial GDMA word, TCK count and readback before quoting throughput.
 
+Ordinary reads (`0x12`), stream reads (`0x15`) and explicit SBA reads (`0x27`) assume repeatable RAM. Their aligned 32-bit SBA path and contiguous RTT RAM segments may use [multi-frame DMA](DEVELOPMENT.md#risc-v-ram-reads). The probe has no target memory map. Use exact SBA (width flag `0x80`) for MMIO, FIFOs and read-clear registers. Writes, exact operations and periodic samples keep their existing paths.
+
+Four-wire `SEQUENCE` skips RX when no record requests TDO. Mixed sequences still capture all clocks and return only the selected bits.
+
 Raw `EXECUTE` always clocks exactly the count in the request. A host using `probex-core` may explicitly call `jtag_execute_packed_allow_idle` to append zero TMS/TDI pairs to a complete four-wire vector whose final TAP state is proven idle. The host hides those TDO bits; the firmware does not infer state or change the raw wire ABI.
 
 On ESP32-C6, ARM `SWJ_PINS` can drive the clock, mode/data, JTAG TDI and target reset. To assert `nTRST`, release the debug session first and use the GPIO/Reset tunnel (`0x80`).
@@ -55,7 +59,7 @@ Supported debug clock steps:
 - **JTAG / Arm JTAG / Arm SWD:** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz` (**13 steps**)
 - **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1 MHz` (**3 steps**)
 - **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**)
-- **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (divider-rounded)
+- **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (upper bound, rounded down to an available divider rate and reported in integer Hz)
 
 ## 3. Bluetooth LE Wi-Fi Provisioning
 

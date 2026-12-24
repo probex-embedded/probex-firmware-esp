@@ -416,7 +416,8 @@ typedef struct riscv_debug_memory_result {
 probex_status_t riscv_debug_memory_exact_sba(uint64_t address, uint8_t access_size, uint8_t *read_data, const uint8_t *write_data, size_t length,
                                              riscv_debug_memory_result_t *result);
 
-/** Read target memory with the debug module's preferred available method.
+/** Read repeatable RAM with the debug module's preferred available method.
+ * May prefetch, burst and retry. Use riscv_debug_memory_exact_sba for MMIO.
  * @param[in] address Starting target byte address aligned to access_size.
  * @param[in] access_size Requested access width in bytes. Availability depends on the selected debug module.
  * @param[out] data Writable buffer of at least length bytes. Consume a complete result only on success.
@@ -476,6 +477,10 @@ probex_status_t riscv_debug_read_memory_abstract(uint64_t address, uint8_t acces
  * @return ProbeX status for the abstract-command write. A failure can leave a partial write.
  */
 probex_status_t riscv_debug_write_memory_abstract(uint64_t address, uint8_t access_size, const uint8_t *data, size_t length);
+/** Read a contiguous 32-bit RAM span via SBA, allowing prefetch and DMA bursts.
+ * The caller must exclude MMIO, fixed-address sampling and side-effectful reads.
+ */
+probex_status_t riscv_debug_read_ram_sba32(uint64_t address, uint8_t *data, size_t length);
 /** Read memory through system bus access.
  * @param[in] address Starting target bus byte address aligned to access_size.
  * @param[in] access_size Width of each SBA access in bytes.

@@ -308,7 +308,7 @@ bool probex_board_jtag_clock_sample(bool tms, bool tdi, uint32_t half_period_cyc
 bool probex_board_jtag_repeat(bool tms, bool tdi, size_t count, uint32_t half_period_cycles, uint32_t clock_hz);
 /** Execute @p bit_count clock symbols, each packed as two bits with TDI in the low bit.
  * @param[in] cycles Packed two-bit clock symbols. Provide at least ceil(bit_count / 4) bytes.
- * @param[out] tdo Required packed TDO buffer with at least ceil(bit_count / 8) bytes.
+ * @param[out] tdo Packed TDO buffer with at least ceil(bit_count / 8) bytes, or NULL to skip capture.
  * @param[in] bit_count Number of TCK pulses to issue.
  * @param[in] half_period_cycles Software-timed TCK half-period in probe CPU cycles.
  * @param[in] clock_hz Configured TCK rate in Hz for board-specific dispatch.

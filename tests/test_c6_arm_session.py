@@ -11,10 +11,10 @@ from test_c6_arm_spi import BOARD, CORE, MOCK
 
 
 def functions(path, *names):
-    src = path.read_text()
+    src = re.sub(r"__attribute__\(\((?:always_inline|noinline)\)\)", "", path.read_text())
     result = []
     for name in names:
-        m = re.search(r"^[\w *]+\b" + name + r"\([^;{}]*\)\s*\{", src, re.M)
+        m = re.search(r"^[\w *]+\n?\b" + name + r"\([^;{}]*\)\s*\{", src, re.M)
         if not m:
             raise ValueError(name)
         at = m.end()

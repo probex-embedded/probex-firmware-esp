@@ -1920,7 +1920,8 @@ void riscv_dtm_rtt_sba_tail(bool enabled)
 }
 
 static PROBER_DEBUG_RAMFUNC probex_status_t
-dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs, bool sba_ready)
+dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs,
+                      bool sba_ready, bool repeatable_ram)
 {
     debug_transport_dmi_stream_t stream;
     uint8_t tdi[6] __attribute__((aligned(4))) = { 0U };
@@ -1977,6 +1978,13 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
     packed_data_scanner = packed_data ? stream.backend.scan_data_packed : NULL;
     idle_cycles = rtt_jtag_short ? g_dtm_rtt_dmi_idle : dtm_dmi_additional_idle_cycles();
     data_aligned = (((uintptr_t)data & (sizeof(uint32_t) - 1U)) == 0U);
+    /* Only the local copy may acquire the RAM-only callback. The shared
+     * backend is also used by DMI writes and fixed-address sampling. */
+    const bool ram_burst = repeatable_ram && address == RISCV_DMI_SBDATA0 && packed_data &&
+                           transport.type == DEBUG_TRANSPORT_JTAG_GPIO && transport.clock_hz >= 8000000U;
+    if (ram_burst) {
+        stream.backend.burst = probex_wire_jtag_sba_burst;
+    }
     /* At 20 MHz four-wire JTAG also needs the conservative scanner at the
      * transition from the first SBDATA0 request to the response burst. */
     const uint32_t gpio_clock = dmi_gpio_clock(transport);
@@ -2077,6 +2085,11 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
         if (!stream_scan_41_packed_data(&stream, packed_data_scanner, request_low, request_high, idle_cycles, &packed_response)) {
             return dtm_scan_failure_status();
         }
+        /* A sticky failure on the priming scan suppresses its request.
+         * Do not launch a batch against an unprimed pipeline. */
+        if (ram_burst && (packed_response & 3U)) {
+            return stream_validate_response_fast((uint8_t)(packed_response & 3U));
+        }
     } else if (!stream_scan_41_selected(&stream, stream_bound, tdi, tdo, idle_cycles)) {
         return dtm_scan_failure_status();
     }
@@ -2139,7 +2152,13 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
             const bool burst_output_aligned = address == RISCV_DMI_SBDATA0;
 #endif
 #if defined(PROBEX_JTAG_SBA_DIRECT_TX) || defined(PROBEX_JTAG_FRAME_DMA) || defined(PROBEX_PLB_DMA)
-            if (burst_output_aligned && word < word_count && stream.backend.burst != NULL && dtm_rtt_use_dma_burst(word_count)) {
+            const bool can_burst = burst_output_aligned;
+#else
+            /* C6 captures into its own aligned DMA buffer and stores the
+             * words bytewise, including unaligned RTT reply payloads. */
+            const bool can_burst = ram_burst;
+#endif
+            if (can_burst && word < word_count && stream.backend.burst != NULL && dtm_rtt_use_dma_burst(word_count)) {
                 size_t completed;
                 status = jtag_dmi_burst(NULL, &data[(word - 1U) * 4U], word_count - word, request_high, idle_cycles, &stream, &completed);
                 if (status != PROBER_STATUS_OK) {
@@ -2147,7 +2166,6 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
                 }
                 word += completed;
             }
-#endif
             for (; word < word_count; ++word) {
                 if (!stream_scan_41_packed_data(&stream, packed_data_scanner, request_low, request_high, idle_cycles, &packed_response)) {
                     return dtm_scan_failure_status();
@@ -2261,16 +2279,16 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
 }
 
 PROBER_DEBUG_RAMFUNC probex_status_t
-riscv_dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs)
+riscv_dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs, bool repeatable_ram)
 {
-    return dtm_dmi_stream_read32(address, data, word_count, trailing_sbcs, false);
+    return dtm_dmi_stream_read32(address, data, word_count, trailing_sbcs, false, repeatable_ram);
 }
 
 #ifdef PROBEX_JTAG_SBA_READ_CONTINUATION
 PROBER_DEBUG_RAMFUNC probex_status_t
 riscv_dtm_dmi_continue_sba_read32(uint8_t *data, size_t word_count, uint32_t *trailing_sbcs)
 {
-    return dtm_dmi_stream_read32(0x3cU, data, word_count, trailing_sbcs, true);
+    return dtm_dmi_stream_read32(0x3cU, data, word_count, trailing_sbcs, true, false);
 }
 #endif
 

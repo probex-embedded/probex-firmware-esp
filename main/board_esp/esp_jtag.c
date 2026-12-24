@@ -57,8 +57,9 @@ static bool esp_jtag_parlio_execute_raw(const uint8_t *cycles, uint8_t *tdo, siz
 
 /* SWJ_PINS shares the attached TAP. The next DMA scan restores its mux;
  * short GPIO scans already use the same routing. */
-void esp_jtag_select_gpio(void)
+bool esp_jtag_select_gpio(void)
 {
+    if (!s_active || (s_use_parlio && !s_parlio.initialized)) return false;
     if (s_use_parlio && !s_parlio.gpio) {
         /* Both data lines idle low after DMA. Preserve unselected pins when
          * only TCK is requested, and enable real pad readback for SWJ_PINS. */
@@ -68,6 +69,7 @@ void esp_jtag_select_gpio(void)
     }
     gpio_ll_input_enable(&GPIO, ESP_PIN_TMS);
     gpio_ll_input_enable(&GPIO, ESP_PIN_TDI);
+    return true;
 }
 
 bool esp_jtag_execute(const uint8_t *cycles, uint8_t *tdo, size_t count)
@@ -219,6 +221,9 @@ bool probex_board_jtag_repeat(bool tms, bool tdi, size_t count,
         return false;
     }
     if (s_use_parlio && count > 0U) {
+        /* A short capture can tear down the wire before the TAP is reset.
+         * The buffer may have been freed or may still belong to DMA. */
+        if (!s_parlio.initialized) return false;
         const uint8_t sym = (uint8_t)((tdi ? 1U : 0U) | (tms ? 2U : 0U));
         const uint8_t fill = (uint8_t)(sym | (sym << 2) | (sym << 4) | (sym << 6));
         size_t done = 0U;
@@ -295,6 +300,25 @@ bool esp_jtag_scan_rti(const uint8_t *frame, uint8_t *captured, unsigned clocks,
     return !min_idle || probex_board_jtag_repeat(false, false, min_idle, s_half_cycles, s_clock_hz);
 }
 
+/* Pack one RTI-to-RTI scan into a zeroed buffer. */
+static inline void pack_dr41(uint8_t *buf, const uint8_t tdi[6])
+{
+    pack_sym(buf, 0, false, true);
+    pack_sym(buf, 3, tdi[0] & 1U, false);
+    /* TDI[1..40] occupy ten complete bytes of TMS:TDI pairs.
+     * Insert each nibble into bits 0,2,4,6. Only bit 40 exits Shift-DR. */
+    static const uint8_t spread[16] = {
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
+        0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        buf[1 + 2*i] = spread[(tdi[i] >> 1) & 15U];
+        buf[2 + 2*i] = spread[(tdi[i] >> 5) | ((tdi[i+1] & 1U) << 3)];
+    }
+    buf[10] |= 0x80U;
+    pack_sym(buf, 44, false, true);
+}
+
 bool probex_board_jtag_scan_dr_41_idle(const uint8_t tdi[6], uint8_t tdo[6],
                                        uint32_t additional_idle_cycles,
                                        uint32_t half_period_cycles, uint32_t clock_hz)
@@ -306,10 +330,7 @@ bool probex_board_jtag_scan_dr_41_idle(const uint8_t tdi[6], uint8_t tdo[6],
     if (s_use_parlio) {
         /* 3 (enter Shift-DR) + 41 (data) + 2 (Exit1->Update->RTI) + idle */
         uint8_t buf[12] = {0};
-        pack_sym(buf, 0, false, true);
-        for (unsigned i = 0; i < 41; ++i)
-            pack_sym(buf, 3+i, (tdi[i/8] >> (i%8)) & 1U, i == 40);
-        pack_sym(buf, 44, false, true);
+        pack_dr41(buf, tdi);
         uint64_t raw = 0;
         if (!esp_jtag_scan_rti(buf, (uint8_t *)&raw, 46U, additional_idle_cycles)) return false;
         raw = (raw >> 3) & ((1ULL << 41) - 1);
@@ -395,14 +416,68 @@ uint32_t probex_wire_jtag_periodic_batch(const struct debug_transport_dmi_stream
     return 0U;
 }
 
+static inline bool sba_burst_allowed(const debug_transport_dmi_stream_t *stream,
+                                     const _Atomic uint32_t *abort_generation, uint32_t epoch)
+{
+    return s_active && s_parlio.initialized && !s_parlio.faulted &&
+           debug_transport_dmi_stream_bound_guard_fast_inline(stream) &&
+           (!abort_generation || atomic_load_explicit(abort_generation, memory_order_relaxed) == epoch) &&
+           !probex_transport_protocol_reset_pending();
+}
+
+/* Only the middle of an already primed, incrementing RAM read. Each
+ * response belongs to the preceding request, including across DMA blocks.
+ * The caller drains the last pending response and checks SBCS. */
 uint64_t probex_wire_jtag_sba_burst(const uint8_t *write_data, uint8_t *read_data, size_t count,
                                     uint32_t high, uint32_t idle,
                                     const struct debug_transport_dmi_stream *stream,
                                     const _Atomic uint32_t *abort_generation, uint32_t epoch)
 {
-    (void)write_data; (void)read_data; (void)count; (void)high; (void)idle;
-    (void)stream; (void)abort_generation; (void)epoch;
-    return 0U;
+    const uint64_t failed = UINT64_C(4) << 32;
+    if (write_data || !read_data || high != (0x3cU << 2) || !stream ||
+        !stream->emergency_disabled || !stream->drive_generation_source || !stream->drive_generation)
+        return failed;
+    /* A zero completed prefix lets the scalar scanner handle the entire
+     * request. Never truncate a large adaptive idle or pad a slow scan. */
+    if (WIRE_DMI_MAX_FRAMES < 2U || count < 2U || s_clock_hz < 8000000U || idle > 18U)
+        return 0U;
+    if (!s_use_parlio || !sba_burst_allowed(stream, abort_generation, epoch)) return failed;
+
+    const unsigned clocks = (46U + idle + 7U) & ~7U;
+    const uint8_t tdi[6] = {1U, 0U, 0U, 0U, (uint8_t)high, 0U};
+    /* All requests are identical. Expand just one frame, double the
+     * waveform in place and reuse its prefix for smaller final groups. */
+    uint8_t frame[16] = {0};
+    pack_dr41(frame, tdi);
+    wire_prepare_wave(&s_parlio, frame, clocks);
+    unsigned frames = 1U;
+    while (frames < WIRE_DMI_MAX_FRAMES && frames * 2U <= count) {
+        const unsigned bytes = frames * clocks;
+        memcpy(s_parlio.wave + bytes, s_parlio.wave, bytes);
+        frames *= 2U;
+    }
+
+    size_t done = 0U;
+    while (count - done >= 2U) {
+        while (frames > count - done) frames /= 2U;
+        const unsigned block = wire_block_index(frames * clocks);
+        if (wire_block_clocks(block) != frames * clocks ||
+            !sba_burst_allowed(stream, abort_generation, epoch) ||
+            !wire_dma_block(&s_parlio, block, true, 0U) ||
+            !sba_burst_allowed(stream, abort_generation, epoch))
+            return failed | done;
+
+        for (unsigned i = 0; i < frames; ++i) {
+            const uint8_t *rx = s_parlio.samples + i * (clocks / 8U);
+            /* Three TAP entry clocks, two status bits, then 32 data bits. */
+            const unsigned ack = (rx[0] >> 3U) & 3U;
+            if (ack) return ((uint64_t)ack << 32) | done;
+            const uint32_t value = (probex_load_le32(rx) >> 5U) | ((uint32_t)rx[4] << 27U);
+            probex_store_le32(read_data + done * 4U, value);
+            ++done;
+        }
+    }
+    return done; /* A possible odd word stays on the single-frame scanner. */
 }
 
 bool probex_board_jtag_bind_dmi_stream_backend(uint32_t clock_hz,
@@ -415,5 +490,7 @@ bool probex_board_jtag_bind_dmi_stream_backend(uint32_t clock_hz,
     backend->scan_data_packed = probex_wire_jtag_dmi_data;
     backend->scan_status_packed = probex_wire_jtag_dmi_status;
     backend->scan_status_packed_word = probex_wire_jtag_dmi_status_word;
+    /* The generic burst slot also serves writes and periodic sampling.
+     * Only the RAM read path installs our read-only hook on its local copy. */
     return true;
 }

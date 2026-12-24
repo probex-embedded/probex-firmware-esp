@@ -34,7 +34,9 @@ enum { ESP_PIN_TCK=6, ESP_PIN_TMS=7, ESP_PIN_TDI=18, ESP_PIN_TDO=2,
 };
 typedef int esp_err_t;
 typedef int probex_status_t;
-typedef struct { int mode,clock_speed_hz,spics_io_num,queue_size,flags; } spi_device_interface_config_t;
+#define CONFIG_XTAL_FREQ 40
+typedef enum {SPI_CLK_SRC_PLL_F80M=1, SPI_CLK_SRC_XTAL=2} spi_clock_source_t;
+typedef struct { int mode,clock_speed_hz,spics_io_num,queue_size,flags; spi_clock_source_t clock_source; } spi_device_interface_config_t;
 typedef spi_device_interface_config_t* spi_device_handle_t;
 typedef struct { int mosi_io_num,miso_io_num,sclk_io_num,quadwp_io_num,quadhd_io_num,max_transfer_sz,flags; } spi_bus_config_t;
 typedef struct { size_t length,rxlength; unsigned flags; uint16_t cmd; uint64_t addr;
@@ -118,7 +120,7 @@ CASES = r"""
 /* This suite isolates ARM packet packing; the session test uses real esp_jtag.c. */
 static esp_parlio_wire_t physical;
 static bool probex_board_debug_pins_acquire(uint32_t hz){(void)hz;return true;}
-static void esp_jtag_select_gpio(void){}
+static bool esp_jtag_select_gpio(void){return true;}
 static void esp_jtag_release(void){}
 static bool esp_jtag_execute(const uint8_t *buf,uint8_t *out,size_t n){
  memcpy(physical.tx_buf,buf,(n+3)/4);
@@ -171,6 +173,19 @@ static void check_jtag(void){
  jframes=0;fail_at=1;assert(probex_wire_arm_jtag_mem_batch(false,3,(void*)data,NULL,4,&ack)==1&&ack==0&&jframes==2);
 }
 static void check_spi(void){
+ const unsigned limits[]={50000,78124,78125,1000000,15000000,61000000,79999999,80000000};
+ const unsigned expect[]={50000,77972,78125,1000000,13333333,40000000,40000000,80000000};
+ for(unsigned i=0;i<sizeof limits/sizeof limits[0];i++){
+   dev_count=0;
+   assert(probex_spi_open(0,limits[i],0)==0 && dev_count==2);
+   assert(probex_spi_clock_hz(0)==expect[i]);
+   for(int j=0;j<2;j++){
+     assert(devs[j].clock_source==(limits[i]<78125?SPI_CLK_SRC_XTAL:SPI_CLK_SRC_PLL_F80M));
+     assert(devs[j].clock_speed_hz==expect[i]);
+   }
+   probex_spi_close(0);
+ }
+ dev_count=0;
  uint8_t tx[]={1,2,5},rx[3]={0};assert(probex_spi_open(0,1000000,0)==0&&dev_count==2&&dma_mode==SPI_DMA_CH_AUTO);
  transferred=phase_count=0;assert(probex_spi_transfer_start(0,true,true,true,tx,3,rx,3)==0);
  assert(phase_count==1&&transferred==24&&memcmp(tx,rx,3)==0&&cs_high);

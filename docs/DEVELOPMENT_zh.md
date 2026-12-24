@@ -69,6 +69,14 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
    - **热路径优化：** 配网结束后关闭 Wi-Fi 省电（`WIFI_PS_NONE`）、直连 FreeRTOS 任务通知唤醒（`xTaskNotifyGive`）、`w1ts`/`w1tc` Bank-0 寄存器操作。
 2. **下一步（真机联调与进一步优化）：**
    - 示波器核验 20 MHz / 10 MHz 边沿对齐与信号完整性，完成全协议真机连接测试。
-   - 基于 PARLIO/SPI2 DMA 补齐 `sba_burst` / `rtt_read` / `periodic_batch` 流式加速。
+   - 实板验证 SBA 多帧读取。专用 `rtt_read` 和 `periodic_batch` 回调尚未接入。
 
 C6 的 PARLIO TX 使用 TDI/TMS/TCK 三个数据位，按每个 TCK 两个样本编码；RX 使用实际 TCK，完整 DMA 块之后使用 GPIO 精确完成尾部。短序列与尾部实际速度可能低于标称频率。C6 的 64 位协议时间戳按标称 CPU 频率缩放单调微秒时间（分辨率 1 µs），GPIO 热路径仍直接读取 32 位周期计数器。若使用 CLI BLE 配网，需激活 ESP-IDF 环境并安装其 test-specific Python 依赖（`install.sh --enable-test-specific`，随后重新 source export.sh）。
+
+### RISC-V 连续 RAM 读取
+
+在 `idf.py menuconfig` 中打开 **ProbeX ESP Configuration → Maximum PARLIO frames per RISC-V RAM read burst**。可选单帧、2 帧（默认）、4 帧或 8 帧。实板对比时，保持目标、时钟和 Wi-Fi 负载一致，以单帧为基线。
+
+四线 JTAG 在 8–20 MHz 下可合并连续 32 位 RAM 读取中段的 SBDATA0 请求。每次读取只生成一次波形，后续各批复用。计入目标最小空闲周期和 BUSY 退避后，每帧占 48、56 或 64 拍。更长的等待和末尾单帧沿用原有扫描流程。20 MHz 下保留前至多三个响应的保护。每批完成后逐帧检查状态，再提交下一批。结尾排空待收响应、检查 SBCS、关闭读触发，最后取回已预读的末字。
+
+运行 `python3 tests/test_c6_dmi_burst.py` 可覆盖四种配置。20 MHz、额外空闲 2 拍、读取 64 个字时，模型中数据扫描阶段分别需要 64、35、21、14 对 TX/RX。模型用单帧模拟保护响应，SBA 建立和收尾由桩函数模拟。实板需另测吞吐、BUSY 比例和取消延迟。取消时已提交的一批可能仍会发完。

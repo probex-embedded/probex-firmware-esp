@@ -757,7 +757,7 @@ static probex_status_t sba_read_memory_pipeline(uint64_t address, uint8_t access
 
 
 static probex_status_t sba_read_memory_stream_burst(uint64_t address, uint8_t access_size, uint8_t *data, size_t length, bool allow_replay, bool *transferred, bool *stream_active,
-                                                      bool keep_streaming, bool verify_dm, bool read_on_address,
+                                                      bool keep_streaming, bool repeatable_ram, bool read_on_address,
                                                       const uint32_t *wrap_address);
 
 #ifdef PROBEX_JTAG_SBA_READ_CONTINUATION
@@ -831,7 +831,7 @@ probex_status_t riscv_debug_read_memory_chunk(uint64_t address, uint8_t access_s
 #endif
 
 static inline probex_status_t sba_read_memory_bounded(uint64_t address, uint8_t access_size, uint8_t *data,
-                                                      size_t length, bool verify_dm)
+                                                      size_t length, bool repeatable_ram)
 {
     bool any_transferred = false;
     /* A BUSY response to SBDATA0 may follow an accepted request that already
@@ -842,7 +842,7 @@ static inline probex_status_t sba_read_memory_bounded(uint64_t address, uint8_t 
         if (access_size == 4U
         ) {
             status = sba_read_memory_stream_burst(address, access_size, data, length, true, &transferred, NULL,
-                                                  false, verify_dm, true, NULL);
+                                                  false, repeatable_ram, true, NULL);
         } else {
             status = sba_read_memory_pipeline(address, access_size, data, length, &transferred);
         }
@@ -854,7 +854,7 @@ static inline probex_status_t sba_read_memory_bounded(uint64_t address, uint8_t 
 
 
 PROBER_DEBUG_RAMFUNC
-probex_status_t rd_sba_read_memory(uint64_t address, uint8_t access_size, uint8_t *data, size_t length)
+probex_status_t rd_sba_read_memory(uint64_t address, uint8_t access_size, uint8_t *data, size_t length, bool repeatable_ram)
 {
     probex_status_t status;
 
@@ -867,7 +867,7 @@ probex_status_t rd_sba_read_memory(uint64_t address, uint8_t access_size, uint8_
         return sba_read_memory_basic(address, access_size, data, length);
 
     if (length > access_size) {
-        status = sba_read_memory_bounded(address, access_size, data, length, false);
+        status = sba_read_memory_bounded(address, access_size, data, length, repeatable_ram);
         if (status != PROBER_STATUS_UNAVAILABLE) {
             return status;
         }
@@ -1813,7 +1813,7 @@ static PROBER_DEBUG_RAMFUNC probex_status_t sba_read_wrap32(uint32_t address, bo
 PROBER_DEBUG_RAMFUNC
 #endif
 static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(uint64_t address, uint8_t access_size, uint8_t *data, size_t length, bool allow_replay, bool *transferred, bool *stream_active,
-                                                      bool keep_streaming, bool verify_dm, bool read_on_address,
+                                                      bool keep_streaming, bool repeatable_ram, bool read_on_address,
                                                       const uint32_t *wrap_address)
 {
     const uint32_t final_config = rd_sba_config_value(access_size, false, false, false);
@@ -1858,7 +1858,6 @@ static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(ui
         *stream_active = true;
     size_t bulk_words = length / access_size - (keep_streaming ? 0U : 1U);
 
-    (void)verify_dm;
     if (continuing) {
         /* The previous checked packet left this packet's first word in
          * SBDATA0. The USB stream still owns the target and address range. */
@@ -1990,7 +1989,8 @@ static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(ui
             } else
 #endif
             {
-                status = riscv_dtm_dmi_stream_read32(DMI_DM_SBDATA0, data, bulk_words, trailing_sbcs);
+                status = riscv_dtm_dmi_stream_read32(DMI_DM_SBDATA0, data, bulk_words, trailing_sbcs,
+                                                     repeatable_ram && access_size == 4U && allow_replay);
             }
 #ifdef PROBEX_CJTAG_FRAME_SCAN
         }

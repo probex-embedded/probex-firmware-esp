@@ -206,7 +206,8 @@ uint32_t debug_transport_get_cpu_clock_hz(void);
 
 /** Issue packed raw JTAG cycles. Each clock is a two-bit TMS/TDI symbol, LSB-first.
  * @param[in] cycles Packed TMS/TDI symbols, four per byte, starting in the low bits.
- * @param[out] tdo Writable LSB-first TDO buffer of at least ceil(bit_count / 8) bytes.
+ * @param[out] tdo Writable LSB-first TDO buffer of at least ceil(bit_count / 8) bytes,
+ * or NULL for a four-wire JTAG sequence with capture disabled.
  * @param[in] bit_count Nonzero number of raw clock pulses.
  * @return true if the sequence completed. The next managed TAP operation must reestablish its state.
  */

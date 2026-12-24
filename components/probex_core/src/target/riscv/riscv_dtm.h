@@ -277,8 +277,9 @@ probex_status_t riscv_dtm_dmi_stream_write32_progress(uint32_t address, const ui
                                                       size_t *accepted_words, uint32_t *trailing_sbcs);
 void riscv_dtm_rtt_sba_tail(bool enabled);
 /* An accelerated SBA stream may return a checked SBCS value with its final data
- * response. Leave trailing_sbcs untouched when the query was not submitted. */
-probex_status_t riscv_dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs);
+ * response. Leave trailing_sbcs untouched when the query was not submitted.
+ * Set repeatable_ram only for an incrementing 32-bit RAM read via SBDATA0. */
+probex_status_t riscv_dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32_t *trailing_sbcs, bool repeatable_ram);
 #ifdef PROBEX_JTAG_SBA_READ_CONTINUATION
 /** Read SBDATA0 after the previous chunk verified the ready SBA state.
  * @param[out] data Little-endian destination with four bytes per word.

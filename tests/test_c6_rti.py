@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 from test_c6_arm_session import functions
-from test_c6_phy import BOARD, PREFIX
+from test_c6_phy import BOARD, WIRE, PREFIX
 
 # The virtual target decodes TMS/TDI on physical rising edges, independently
 # of the probe's packed buffer. Use asymmetric words to catch shift/off-by-one.
@@ -41,10 +41,10 @@ static bool s_active=true,s_use_parlio=true;
 static unsigned s_half_cycles=4,s_clock_hz;
 static bool probex_board_jtag_clock_supported(unsigned hz){return hz!=0;}
 """
-src+=functions(BOARD/"esp_parlio_wire.h","wire_select_gpio","esp_parlio_wire_xfer")
+src+=WIRE
 src+=functions(BOARD/"esp_jtag.c","esp_jtag_parlio_execute_raw","jtag_tick_gpio","pack_sym",
     "probex_board_jtag_repeat","probex_board_jtag_execute","esp_jtag_execute","esp_jtag_scan_rti",
-    "probex_board_jtag_scan_dr_41_idle","probex_wire_jtag_dmi_full","probex_wire_jtag_dmi_data",
+    "pack_dr41","probex_board_jtag_scan_dr_41_idle","probex_wire_jtag_dmi_full","probex_wire_jtag_dmi_data",
     "probex_wire_jtag_dmi_status","probex_wire_jtag_dmi_status_word","probex_board_jtag_bind_dmi_stream_backend")
 src+="enum {ESP_ARM_JTAG=1}; static int s_link=ESP_ARM_JTAG;\n"
 src+=functions(BOARD/"esp_arm.c","pack_ajtag_sym","arm_jtag_dr")
@@ -72,6 +72,8 @@ static void arm(unsigned hz,unsigned bp,unsigned idle,unsigned n,unsigned chunks
  assert(additional>=idle);
 }
 int main(void){
+ /* Every TDI position, including cross-byte pairs and unused bits in byte 5. */
+ for(unsigned i=0;i<48;i++)rv(20000000,0,48,1,UINT64_C(1)<<i);
  rv(1000000,0,46,1,0);rv(5000000,7,53,1,UINT64_MAX);
  rv(8000000,0,48,1,UINT64_MAX);assert(!gpio_edges && tx_bytes==48 && expected_rx==6 && rx_capacity==8);
  rv(20000000,1,48,1,2);rv(20000000,2,48,1,1);rv(20000000,3,56,1,5);

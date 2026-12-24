@@ -31,7 +31,7 @@ typedef struct { unsigned idle_value; } parlio_transmit_config_t;
 typedef struct { unsigned delimiter; } parlio_receive_config_t;
 typedef struct {
  int tx,rx,clk,d0,d1,sense; unsigned half,delim[WIRE_LENGTHS]; bool initialized,gpio,faulted;
- uint8_t tx_buf[4096],rx_buf[2048],wave[512]; _Alignas(4) uint8_t samples[64]; size_t received;
+ uint8_t tx_buf[4096],rx_buf[2048]; _Alignas(4) uint8_t wave[512]; _Alignas(4) uint8_t samples[64]; size_t received;
 } esp_parlio_wire_t;
 static esp_parlio_wire_t w;
 static bool data[3], gpio, bad_rx, padded_rx;
@@ -90,6 +90,9 @@ static void esp_parlio_wire_deinit(esp_parlio_wire_t *p){p->faulted=true;stops++
 wire_header=(BOARD/"esp_parlio_wire.h").read_text()
 PREFIX=PREFIX.replace("/* INSERT_PRODUCTION_WIRE_LAYOUT */",
                       wire_header[wire_header.index("#define ESP_PARLIO_MAX_BYTES"):wire_header.index("typedef struct")])
+WIRE = "".join(function("esp_parlio_wire.h", name) for name in
+               ("wire_select_gpio", "wire_prepare_wave", "wire_dma_block", "esp_parlio_wire_xfer"))
+
 WCH = r"""
 #define WCH_RMT_RES_HZ 80000000U
 #define WCH_SDI_HEADER_SLOTS 9
@@ -181,9 +184,8 @@ int main(void){
 }
 """
 if __name__ == "__main__":
-    phy = "esp_parlio_wire.h"
     wch = "esp_wch.c"
-    unit = (PREFIX + function(phy,"wire_select_gpio") + function(phy,"esp_parlio_wire_xfer") +
+    unit = (PREFIX + WIRE +
             WCH + function(wch,"sdi_host_bit") + function(wch,"sdi_exchange_rmt") +
             function(wch,"probex_wch_sdi_reset") + TEST)
     with tempfile.TemporaryDirectory() as directory:

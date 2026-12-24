@@ -158,7 +158,7 @@ static bool arm_acquire(uint32_t hz, esp_arm_link_t next)
 bool probex_board_swj_pins(bool jtag, uint8_t output, uint8_t select, uint8_t *sample)
 {
     if (!sample || s_link != (jtag ? ESP_ARM_JTAG : ESP_ARM_SWD)) return false;
-    if (jtag) esp_jtag_select_gpio();
+    if (jtag && !esp_jtag_select_gpio()) return false;
     /* Drive data before a requested rising edge. */
     if ((select & SWJ_CLOCK) && !(output & SWJ_CLOCK)) {
         esp_fast_gpio_set(ESP_PIN_TCK, false);

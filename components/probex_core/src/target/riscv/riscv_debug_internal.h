@@ -262,7 +262,7 @@ probex_status_t rd_validate_memory_request(uint64_t address, uint8_t access_size
 probex_status_t rd_validate_sba_memory_request(uint64_t address, uint8_t access_size, const void *data, size_t length);
 bool rd_memory_range_fits_sba(uint64_t address, size_t length);
 probex_status_t rd_sba_write_data(uint8_t access_size, uint64_t value);
-probex_status_t rd_sba_read_memory(uint64_t address, uint8_t access_size, uint8_t *data, size_t length);
+probex_status_t rd_sba_read_memory(uint64_t address, uint8_t access_size, uint8_t *data, size_t length, bool repeatable_ram);
 probex_status_t rd_sba_write_memory(uint64_t address, uint8_t access_size, const uint8_t *data, size_t length);
 probex_status_t rd_note_pipeline_status(probex_status_t status);
 probex_status_t rd_pipeline_write(riscv_dtm_dmi_pipeline_t *pipeline, uint32_t address, uint32_t data, riscv_dtm_dmi_result_t *completed);
