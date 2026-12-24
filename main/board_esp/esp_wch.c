@@ -431,29 +431,34 @@ void probex_wch_rvswd_stop(void) { wch_stop(WCH_RVSWD); }
 #if CONFIG_PROBEX_TWOWIRE_SPI
 /* In narrow mode the target can start driving *at* the rising edge of
  * slot 13. SPI releases on the next falling edge. Generate only these
- * two control clocks in GPIO and leave DATA disconnected during RX. */
-static void IRAM_ATTR rvswd_narrow_handoff(void)
+ * two control clocks in GPIO and release DATA before starting RX. */
+static inline bool rvswd_narrow_handoff(void)
 {
     const uint32_t half = s_rvswd_half;
-    /* Both software latches start and end high. Preload the data enable
-     * before routing either pad to GPIO, keeping CLK high throughout. */
-    esp_fast_gpio_output(ESP_PIN_TMS, true);
-    tw_route(ESP_PIN_TCK, SIG_GPIO_OUT_IDX, true);
+    if (tw_cancelled(&s_rv_spi)) {
+        esp_fast_gpio_output(ESP_PIN_TMS, false);
+        return false;
+    }
     tw_route(ESP_PIN_TMS, SIG_GPIO_OUT_IDX, true);
+    /* Both latches start high. Invert the GPIO clock so one W1TS write
+     * can lower CLK and raise DATA together for slot 13. Selecting GPIO
+     * supplies the first falling edge, restoring SPI supplies the last rise. */
     const uint32_t irq = probex_pal_irq_lock();
-    esp_fast_gpio_set(ESP_PIN_TCK, false);
+    GPIO.func_out_sel_cfg[ESP_PIN_TCK].val = (gpio_func_out_sel_cfg_reg_t){
+        .out_sel = SIG_GPIO_OUT_IDX, .oen_sel = 1, .out_inv_sel = 1,
+    }.val;
     esp_fast_gpio_set(ESP_PIN_TMS, false);
+    tw_apply();
     esp_delay_cycles(half);
-    esp_fast_gpio_set(ESP_PIN_TCK, true);
+    esp_fast_gpio_set(ESP_PIN_TCK, false); /* inverted, first rising edge */
+    const bool synced = !SPI_LL_GET_HW(SPI2_HOST)->cmd.update;
     esp_delay_cycles(half);
-    esp_fast_gpio_set(ESP_PIN_TCK, false);
-    esp_fast_gpio_set(ESP_PIN_TMS, true);
+    GPIO.out_w1ts.val = (1U << ESP_PIN_TCK) | (1U << ESP_PIN_TMS);
     esp_delay_cycles(half);
-    esp_fast_gpio_set(ESP_PIN_TCK, true);
+    tw_route(ESP_PIN_TCK, FSPICLK_OUT_IDX, false);
     esp_fast_gpio_output(ESP_PIN_TMS, false);
     probex_pal_irq_unlock(irq);
-    tw_route(ESP_PIN_TCK, FSPICLK_OUT_IDX, false);
-    tw_data_enable(false);
+    return synced || tw_updated(s_rv_spi.timeout_cycles) || tw_fault(&s_rv_spi);
 }
 
 static bool rvswd_wake_spi(unsigned clocks)
@@ -482,43 +487,57 @@ static bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch
 {
     unsigned header = 0;
     for (unsigned i = 0; i < 9U; ++i) header = (header << 1) | symbols[i];
-    if (!tw_transfer(&s_rv_spi, header, 9, NULL, 3)) return false;
-
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    tw_configure(header, 9, NULL, 3);
+    if (!tw_launch(&s_rv_spi)) return false;
     const bool early = !payload && symbols[13] == WCH_RVSWD_RELEASE;
     const bool narrow = !payload && !early && s_rvswd_narrow;
     if (payload) {
-        /* 01 + 32 payload bits + parity occupy CMD[3] and ADDR[32].
-         * The three-bit reply length is unchanged from the header. */
+        /* Split 01, 32 payload bits and parity across CMD and ADDR. */
         const uint32_t addr = (*payload << 1) | symbols[46];
-        if (!tw_transfer(&s_rv_spi, 2U | (*payload >> 31), 3, &addr, 3)) return false;
+        tw_configure(2U | (*payload >> 31), 3, &addr, 3);
     } else if (narrow) {
-        if (probex_transport_protocol_reset_pending()) return false;
-        rvswd_narrow_handoff();
-        if (!tw_transfer(&s_rv_spi, 0, 0, NULL, 36) ||
-            probex_transport_protocol_reset_pending()) return false;
-        tw_data_enable(true);
+        esp_fast_gpio_output(ESP_PIN_TMS, true); /* Preload GPIO OE under SPI control. */
+        tw_configure(0, 0, NULL, 36);
     } else {
-        /* Same command + MISO phases as the header. Change only lengths
-         * and the one- or two-bit command. */
-        const spi_user2_reg_t cmd = {
-            .usr_command_bitlen = !early, .usr_command_value = early ? 0 : 0x40,
-            .mst_rempty_err_end_en = 1,
-        };
-        hw->user2.val = cmd.val;
-        hw->ms_dlen.val = early ? 36U : 35U;
-        if (!tw_start(&s_rv_spi)) return false;
+        tw_configure(early ? 0 : 1, early ? 1 : 2, NULL, early ? 37 : 36);
     }
+    if (!tw_wait(&s_rv_spi)) {
+        if (narrow) esp_fast_gpio_output(ESP_PIN_TMS, false);
+        return false;
+    }
+    if (narrow ? !rvswd_narrow_handoff() : !tw_sync(&s_rv_spi)) return false;
+    if (!tw_trigger(&s_rv_spi, false)) return false;
 
-    /* Start the stop transaction once the raw reply is safe in registers.
-     * Decode the payload while SPI2 sends 110 and returns DATA high. */
-    const uint32_t low = hw->data_buf[0].val;
-    const uint8_t hi = payload ? 0 : hw->data_buf[1].val;
-    hw->user.val = (spi_user_reg_t){.sio = 1, .usr_command = 1}.val;
+    /* A falling CLK proves the commandless receive phase has started.
+     * SPI now owns OE and keeps DATA high-Z through the last reply bit.
+     * If the low phase is missed, reconnect only after USR goes idle. */
+    bool reconnect = narrow;
+    if (narrow) {
+        /* Vary sample spacing to avoid polling at a multiple of TCK.
+         * The search is bounded even when the clock is stuck high. */
+        for (unsigned i = 0; i < 8U; ++i) {
+            if (!esp_fast_gpio_get(ESP_PIN_TCK)) {
+                if (!tw_cancelled(&s_rv_spi)) {
+                    tw_data_enable(true);
+                    reconnect = false;
+                }
+                break;
+            }
+            esp_delay_cycles(2U * i);
+        }
+    }
+    /* Stage only the 110 command. Clearing usr_miso while USR is still
+     * active loses the reply. The command-only stop leaves the FIFO intact. */
     hw->user2.val = (spi_user2_reg_t){
         .usr_command_bitlen = 2, .usr_command_value = 0xc0, .mst_rempty_err_end_en = 1,
     }.val;
-    if (!tw_launch(&s_rv_spi, true)) return false;
+    if (!tw_wait(&s_rv_spi)) return false;
+    hw->user.val = (spi_user_reg_t){.sio = 1, .usr_command = 1}.val;
+    if (!tw_sync(&s_rv_spi) || !tw_trigger(&s_rv_spi, reconnect) || !tw_wait(&s_rv_spi) ||
+        tw_cancelled(&s_rv_spi)) return false;
+    const uint32_t low = hw->data_buf[0].val;
+    const uint8_t hi = payload ? 0 : hw->data_buf[1].val;
     if (payload) {
         result->payload = 0;
         result->tail = (low & 0xe0U) >> 1;
@@ -527,7 +546,7 @@ static bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch
         result->payload = early ? (lo << 1) | (hi >> 7) : lo;
         result->tail = (hi << early) & 0xf0U;
     }
-    return tw_wait(&s_rv_spi) && !probex_transport_protocol_reset_pending();
+    return true;
 }
 
 #else

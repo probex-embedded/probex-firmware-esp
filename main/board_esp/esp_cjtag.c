@@ -59,12 +59,17 @@ static int cjtag_counter_index(void)
     return found;
 }
 
-static inline bool cjtag_counter_read(int *value)
+/* PCNT counts only up. Ignore the unused high bits in the modulo delta.
+ * An ambiguous route uses the IDF handle throughout the scan. */
+static inline bool cjtag_counter_read(int index, unsigned *value)
 {
-    /* No accumulator or watch ISR. The hardware wraps at CJ_COUNT_LIMIT.
-     * Fall back to the owning handle if the routing is ambiguous. */
-    if (s_cj_counter < 0) return pcnt_unit_get_count(s_cj_unit, value) == ESP_OK;
-    *value = pcnt_ll_get_count(PCNT_LL_GET_HW(0), s_cj_counter);
+    if (__builtin_expect(index >= 0, 1)) {
+        *value = pcnt_ll_get_count(PCNT_LL_GET_HW(0), index);
+        return true;
+    }
+    int count;
+    if (pcnt_unit_get_count(s_cj_unit, &count) != ESP_OK) return false;
+    *value = count;
     return true;
 }
 
@@ -101,7 +106,7 @@ static void cjtag_counter_close(void)
 
 static bool cjtag_spi_ready(void)
 {
-    return s_acquired && !s_cj_spi.faulted && !probex_transport_protocol_reset_pending();
+    return s_acquired && s_cj_spi.device && !s_cj_spi.faulted && !probex_transport_protocol_reset_pending();
 }
 
 static bool cjtag_send(unsigned command, unsigned bits)
@@ -296,47 +301,48 @@ static IRAM_ATTR bool cjtag_scan(const uint8_t *cycles, const uint8_t *tdi,
     if (tdo) memset(tdo, 0, (count + 7U) / 8U);
 #if CONFIG_PROBEX_TWOWIRE_SPI
     if (!cjtag_spi_ready()) return false;
+    const int counter = s_cj_counter;
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
-    const spi_user_reg_t user = {.sio = 1, .usr_command = 1, .usr_miso = 1};
-    hw->user.val = user.val;
-    hw->ms_dlen.val = 0; /* one TDO bit */
-    int previous = 0;
-    if (tdo && !cjtag_counter_read(&previous)) return false;
-    unsigned last = 4U; /* Force UPDATE for the first symbol of every scan. */
+    unsigned previous = 0;
+    if (tdo && !cjtag_counter_read(counter, &previous)) return false;
     unsigned pair = cjtag_pair(cycles, tdi, 0, exit_on_last && count == 1U);
+    tw_configure(pair, 2, NULL, 1);
     tw_data_enable(true);
-#endif
+    if (!tw_launch(&s_cj_spi)) goto fail;
+    unsigned sample = 0;
     for (size_t i = 0; i < count; ++i) {
-#if CONFIG_PROBEX_TWOWIRE_SPI
-        /* SPI2 retains the command between identical triples. Compute
-         * the next pair while the current one is on the wire. */
-        if (pair != last) {
-            const spi_user2_reg_t cmd = {
+        /* Account for the two driven levels while the transfer is active.
+         * Keep this arithmetic ahead of the APB wait in optimized builds. */
+        unsigned expected = previous + (pair >> 1) + (pair & 1U);
+        __asm__ volatile ("" : "+r" (expected));
+        const unsigned last = pair;
+        const bool more = i + 1U < count;
+        if (more) pair = cjtag_pair(cycles, tdi, i + 1U, exit_on_last && i + 2U == count);
+        const bool changed = pair != last;
+        if (changed) {
+            hw->user2.val = (spi_user2_reg_t){
                 .usr_command_bitlen = 1, .usr_command_value = pair << 6,
                 .mst_rempty_err_end_en = 1,
-            };
-            hw->user2.val = cmd.val;
+            }.val;
         }
-        if (!tw_launch(&s_cj_spi, pair != last)) goto fail;
-        last = pair;
-        if (i + 1U < count) pair = cjtag_pair(cycles, tdi, i + 1U, exit_on_last && i + 2U == count);
         if (!tw_wait(&s_cj_spi)) goto fail;
-        if (!tdo) continue;
-        int next;
-        if (!cjtag_counter_read(&next)) goto fail;
-        const unsigned highs = (unsigned)(next - previous) & (CJ_COUNT_LIMIT - 1U);
-        previous = next;
-        const unsigned sample = highs - (last >> 1) - (last & 1U);
-        if (sample > 1U) goto fail;
+        if (changed && !tw_sync(&s_cj_spi)) goto fail;
+        if (tdo) {
+            if (!cjtag_counter_read(counter, &previous)) goto fail;
+            sample = (previous - expected) & (CJ_COUNT_LIMIT - 1U);
+            if (sample > 1U) goto fail;
+        }
+        if (__builtin_expect(more, 1) && !tw_trigger(&s_cj_spi, false)) goto fail;
+        if (sample) tdo[i >> 3] |= (uint8_t)(1U << (i & 7U));
+    }
+    tw_data_enable(false);
 #else
+    for (size_t i = 0; i < count; ++i) {
         if ((i & 31U) == 0U && probex_transport_protocol_reset_pending()) return false;
         const unsigned pair = cjtag_pair(cycles, tdi, i, exit_on_last && i + 1U == count);
         const bool sample = oscan1_bit_gpio(pair & 1U, !(pair & 2U), s_half);
-#endif
         if (tdo && sample) tdo[i >> 3] |= (uint8_t)(1U << (i & 7U));
     }
-#if CONFIG_PROBEX_TWOWIRE_SPI
-    tw_data_enable(false);
 #endif
     return !probex_transport_protocol_reset_pending();
 #if CONFIG_PROBEX_TWOWIRE_SPI

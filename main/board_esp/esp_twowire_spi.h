@@ -16,12 +16,20 @@
 #include "hal/spi_ll.h"
 #include "probex_transport.h"
 #include "soc/gpio_pins.h"
+#include "tcp_server.h"
 
 typedef struct {
     spi_device_handle_t device;
+    const atomic_bool *reset;
     uint32_t timeout_cycles;
     bool faulted;
 } esp_twowire_spi_t;
+
+/* Only observe cancellation here. No TCP state is consumed by the wire. */
+static inline bool tw_cancelled(const esp_twowire_spi_t *bus)
+{
+    return atomic_load_explicit(bus->reset, memory_order_relaxed);
+}
 
 /* The wire owns both matrix outputs. Switch source and OE in one write
  * so a software handoff cannot briefly enable the wrong data source. */
@@ -37,14 +45,21 @@ static inline void tw_data_enable(bool enable)
     tw_route(ESP_PIN_TMS, FSPID_OUT_IDX, !enable);
 }
 
-static inline bool tw_update(uint32_t start, uint32_t timeout)
+static inline bool tw_updated(uint32_t timeout)
 {
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
-    hw->cmd.val = (spi_cmd_reg_t){.update = 1}.val;
+    if (__builtin_expect(!hw->cmd.update, 1)) return true;
+    const uint32_t start = esp_cpu_get_cycle_count();
     while (hw->cmd.update) {
         if (esp_cpu_get_cycle_count() - start >= timeout) return false;
     }
     return true;
+}
+
+static inline void tw_apply(void)
+{
+    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    hw->cmd.val = (spi_cmd_reg_t){.update = 1}.val;
 }
 
 static inline void tw_close(esp_twowire_spi_t *bus)
@@ -83,14 +98,17 @@ static inline bool tw_open(esp_twowire_spi_t *bus, uint32_t hz, bool idle_high)
         goto free_bus;
     }
     /* One 512-bit FIFO at 100 kHz needs 5.12 ms. Allow 10 ms. */
-    *bus = (esp_twowire_spi_t){.device = dev, .timeout_cycles = probex_pal_cycles_hz() / 100U};
+    *bus = (esp_twowire_spi_t){
+        .device = dev, .reset = probex_tcp_reset_flag(), .timeout_cycles = probex_pal_cycles_hz() / 100U,
+    };
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     spi_ll_set_data_pin_idle_level(hw, idle_high);
     hw->user.cs_hold = 0;
     /* The only address phase is the 32-bit RVSWD write field. */
     spi_ll_set_addr_bitlen(hw, 32);
     hw->user.usr_addr = 0;
-    if (!tw_update(esp_cpu_get_cycle_count(), bus->timeout_cycles) ||
+    tw_apply();
+    if (!tw_updated(bus->timeout_cycles) ||
         probex_transport_protocol_reset_pending()) {
         tw_close(bus);
         return false;
@@ -117,21 +135,36 @@ static inline bool tw_fault(esp_twowire_spi_t *bus)
     return false;
 }
 
-static inline bool IRAM_ATTR tw_launch(esp_twowire_spi_t *bus, bool update)
+/* Stage the next APB configuration while USR is active. Synchronize it
+ * only after USR clears. A register update alone never generates clocks. */
+static inline bool tw_sync(esp_twowire_spi_t *bus)
 {
-    if (!bus->device || bus->faulted) return false;
-    if (update && !tw_update(esp_cpu_get_cycle_count(), bus->timeout_cycles)) return tw_fault(bus);
-    if (probex_transport_protocol_reset_pending()) return false;
+    tw_apply();
+    return tw_updated(bus->timeout_cycles) || tw_fault(bus);
+}
+
+static inline bool IRAM_ATTR tw_trigger(esp_twowire_spi_t *bus, bool reconnect)
+{
+    if (__builtin_expect(tw_cancelled(bus), 0)) return false;
+    if (reconnect) tw_data_enable(true);
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     hw->cmd.val = (spi_cmd_reg_t){.usr = 1}.val;
     return true;
+}
+
+static inline bool tw_launch(esp_twowire_spi_t *bus)
+{
+    return bus->device && !bus->faulted && tw_sync(bus) && tw_trigger(bus, false);
 }
 
 static inline bool IRAM_ATTR tw_wait(esp_twowire_spi_t *bus)
 {
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     const uint32_t start = esp_cpu_get_cycle_count();
+    /* Poll in groups so the cycle counter is off the completion path.
+     * Each volatile read is a new sample. The deadline bounds all groups. */
     while (hw->cmd.usr) {
+        if (!hw->cmd.usr || !hw->cmd.usr) break;
         if (esp_cpu_get_cycle_count() - start >= bus->timeout_cycles) return tw_fault(bus);
     }
     return true;
@@ -139,12 +172,12 @@ static inline bool IRAM_ATTR tw_wait(esp_twowire_spi_t *bus)
 
 static inline bool tw_start(esp_twowire_spi_t *bus)
 {
-    return tw_launch(bus, true) && tw_wait(bus);
+    return tw_launch(bus) && tw_wait(bus);
 }
 
 /* 0..16 command bits, optionally followed by a 32-bit address field.
  * The C6 FIFO is dedicated to the reply. Both wire directions are MSB-first. */
-static inline bool tw_transfer(esp_twowire_spi_t *bus, unsigned cmd, unsigned bits,
+static inline void tw_configure(unsigned cmd, unsigned bits,
                                const uint32_t *addr, unsigned rx)
 {
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
@@ -161,6 +194,12 @@ static inline bool tw_transfer(esp_twowire_spi_t *bus, unsigned cmd, unsigned bi
     }
     if (addr) hw->addr.val = *addr;
     if (rx) hw->ms_dlen.val = rx - 1U;
+}
+
+static inline bool tw_transfer(esp_twowire_spi_t *bus, unsigned cmd, unsigned bits,
+                               const uint32_t *addr, unsigned rx)
+{
+    tw_configure(cmd, bits, addr, rx);
     return tw_start(bus);
 }
 #endif

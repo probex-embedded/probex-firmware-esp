@@ -15,6 +15,7 @@ RV = BOARD / "esp_wch.c"
 source = r"""
 #include <assert.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "wch_rvswd.h"
 #include "board_pins.h"
@@ -28,13 +29,13 @@ source = r"""
 #define PCNT_LL_CHANS_PER_UNIT 2
 #define PCNT_LL_GET_HW(id) 0
 enum {SIG_GPIO_OUT_IDX=1, FSPICLK_OUT_IDX, FSPID_OUT_IDX};
-typedef union { struct {unsigned out_sel:8, oen_sel:1;}; uint32_t val; } gpio_func_out_sel_cfg_reg_t;
-typedef struct { gpio_func_out_sel_cfg_reg_t func_out_sel_cfg[8]; } gpio_dev_t;
+typedef union { struct {unsigned out_sel:8, out_inv_sel:1, oen_sel:1;}; uint32_t val; } gpio_func_out_sel_cfg_reg_t;
+typedef struct { gpio_func_out_sel_cfg_reg_t func_out_sel_cfg[8]; struct {uint32_t val;} out_w1ts; } gpio_dev_t;
 static gpio_dev_t GPIO;
 #define clk_route GPIO.func_out_sel_cfg[ESP_PIN_TCK]
 #define data_route GPIO.func_out_sel_cfg[ESP_PIN_TMS]
 #define enabled (data_route.out_sel==FSPID_OUT_IDX && !data_route.oen_sel)
-typedef struct { int device; uint32_t timeout_cycles; bool faulted; } esp_twowire_spi_t;
+typedef struct { int device; const atomic_bool *reset; uint32_t timeout_cycles; bool faulted; } esp_twowire_spi_t;
 typedef union { struct {unsigned update:1,usr:1;}; uint32_t val; } spi_cmd_reg_t;
 typedef union { struct {unsigned sio:1,usr_command:1,usr_addr:1,usr_miso:1,usr_mosi:1;}; uint32_t val; } spi_user_reg_t;
 typedef union { struct {unsigned usr_command_value:16,usr_command_bitlen:4,mst_rempty_err_end_en:1;}; uint32_t val; } spi_user2_reg_t;
@@ -43,11 +44,13 @@ typedef struct {
     spi_user_reg_t user; spi_user2_reg_t user2;
     struct { uint32_t val; } addr,ms_dlen,data_buf[16];
 } spi_dev_t;
-static spi_dev_t spi;
-static esp_twowire_spi_t s_cj_spi={1,10,false},s_rv_spi={1,10,false};
+static spi_dev_t spi,active;
+static atomic_bool pending;
+static esp_twowire_spi_t s_cj_spi={1,&pending,10,false},s_rv_spi={1,&pending,10,false};
 static bool s_acquired=true, s_rvswd_narrow, stopped, cancel, running=true;
 static bool clk, data, drive, locked;
-static unsigned rises;
+static unsigned rises, probes, bad_count, fail_update, cancel_update;
+static bool miss_clock;
 static unsigned s_rvswd_half=80, s_cj_unit, count, glitches, stage, launches, fail_at;
 static unsigned mode, header, word, reply, tail, wake, narrow, now, cancel_after;
 static unsigned updates, last_cmd, runs, direct_reads, driver_reads;
@@ -56,32 +59,43 @@ static struct { struct { struct {
     int pulse_sig_id_matrix, ctl_sig_id_matrix;
 } channels[2]; } units[4]; } soc_pcnt_signals[1];
 static uint8_t pairs[40],tdi[20],expected[20];
-static bool probex_transport_protocol_reset_pending(void){return cancel||launches>=cancel_after;}
+static bool probex_transport_protocol_reset_pending(void){return cancel||pending;}
 static void probex_transport_poll_during_transfer(void){}
 static bool wch_active(int wire){assert(wire==WCH_RVSWD);return running&&!probex_transport_protocol_reset_pending();}
 static void wch_stop(int wire){assert(wire==WCH_RVSWD);stopped=true;}
-static void esp_delay_cycles(unsigned ticks){assert(ticks==80||ticks==320);}
+static void esp_delay_cycles(unsigned ticks){assert(ticks<=16||ticks==32||ticks==80||ticks==320);}
 static unsigned probex_pal_irq_lock(void){
     assert(!locked && clk && data && drive && s_rvswd_narrow);
-    assert(clk_route.out_sel==SIG_GPIO_OUT_IDX && clk_route.oen_sel);
+    assert(clk_route.out_sel==FSPICLK_OUT_IDX && !clk_route.oen_sel);
     assert(data_route.out_sel==SIG_GPIO_OUT_IDX && data_route.oen_sel);
-    locked=true;rises=0;return 42;
+    GPIO.out_w1ts.val=0;locked=true;rises=0;return 42;
 }
 static void esp_fast_gpio_set(int pin,bool high){
-    assert(locked && drive);
-    if(pin==ESP_PIN_TCK){
-        assert(high!=clk);clk=high;
-        if(high){assert(data==(rises==1));rises++;}
-    }else{assert(pin==ESP_PIN_TMS && !clk);data=high;}
+    assert(locked && drive && clk_route.out_sel==SIG_GPIO_OUT_IDX && clk_route.oen_sel);
+    assert(clk_route.out_inv_sel && !high && !rises && clk);
+    if(pin==ESP_PIN_TCK){assert(!data);clk=false;rises++;}
+    else{assert(pin==ESP_PIN_TMS);data=false;}
 }
 static void esp_fast_gpio_output(int pin,bool on){
-    assert(pin==ESP_PIN_TMS && on!=drive && clk && data);
-    if(on)assert(enabled && !locked);
-    else assert(locked && rises==2);
+    assert(pin==ESP_PIN_TMS && on!=drive);
+    if(on)assert(enabled && !locked && spi.cmd.usr);
+    else if(locked){
+        assert(!clk && !data && rises==1);
+        /* W1TS lowered inverted CLK and raised DATA at the same edge. */
+        assert(GPIO.out_w1ts.val==((1U<<ESP_PIN_TCK)|(1U<<ESP_PIN_TMS)));
+        clk=data=true;
+        assert(clk_route.out_sel==FSPICLK_OUT_IDX && !clk_route.oen_sel && !clk_route.out_inv_sel);
+        rises++;
+    }
     drive=on;
 }
 static void probex_pal_irq_unlock(unsigned key){
-    assert(locked && key==42 && !drive && clk && data);locked=false;narrow++;
+    assert(locked && key==42 && !drive && rises==2 && data);locked=false;narrow++;
+}
+static bool esp_fast_gpio_get(int pin){
+    assert(pin==ESP_PIN_TCK && !drive && !enabled && spi.cmd.usr);
+    assert(active.user.usr_miso && !active.user.usr_command);
+    probes++;assert(probes<=8);return miss_clock || probes<3;
 }
 static int gpio_output_disable(int pin){assert(pin==6||pin==7);glitches++;return 0;}
 static int gpio_ll_get_in_signal_connected_io(gpio_dev_t *hw,int signal){assert(hw==&GPIO);return routes[signal];}
@@ -92,27 +106,31 @@ static void spi_ll_set_command(spi_dev_t *hw,unsigned val,int bits,bool lsb){
     assert(!lsb&&val==1&&bits==1);hw->user2.usr_command_value=0x80;
 }
 static void transfer(void){
-    unsigned n=spi.user.usr_command?spi.user2.usr_command_bitlen+1:0;
-    unsigned cmd=__builtin_bswap16(spi.user2.usr_command_value)>>(16-n);
-    unsigned rx=spi.user.usr_miso?spi.ms_dlen.val+1:0;
-    assert(spi.user.sio);
-    assert(!locked && !drive && clk_route.out_sel==FSPICLK_OUT_IDX && !clk_route.oen_sel);
-    assert(data_route.out_sel==FSPID_OUT_IDX);
+    unsigned n=active.user.usr_command?active.user2.usr_command_bitlen+1:0;
+    unsigned cmd=__builtin_bswap16(active.user2.usr_command_value)>>(16-n);
+    unsigned rx=active.user.usr_miso?active.ms_dlen.val+1:0;
+    assert(active.user.sio);
+    /* USER2 and lengths are staged for the next transaction. Clearing
+     * MISO before the current USR completes breaks C6 FIFO capture. */
+    if(rx)assert(spi.user.usr_miso);
+    assert(!locked && clk_route.out_sel==FSPICLK_OUT_IDX && !clk_route.oen_sel);
     unsigned i=launches++;
+    assert(drive==(i==0 && mode==5 && s_rvswd_narrow));
+    if(launches==cancel_after)pending=true;
     if(mode<=2){ /* packed, TAP shift with exit, TAP without buffers */
         unsigned out=mode==0?(pairs[i/4]>>(2*(i%4)))&3:mode==1?
               ((tdi[i/8]>>(i%8))&1)|(2*(i+1==stage)):0;
-        assert(enabled && n==2 && rx==1 && !spi.user.usr_addr && !spi.user.usr_mosi);
+        assert(enabled && n==2 && rx==1 && !active.user.usr_addr && !active.user.usr_mosi);
         assert(cmd==((!(out&1))<<1|(out>>1)));
         if(!i || cmd!=last_cmd)runs++;
         last_cmd=cmd;
         assert(updates==runs);
         unsigned tdo=(expected[i/8]>>(i%8))&1;
-        count=(count+(cmd>>1)+(cmd&1)+tdo)&16383U;
+        count=(count+(cmd>>1)+(cmd&1)+tdo+4*(i==bad_count))&16383U;
         spi.data_buf[0].val=tdo?0:0x80; /* deliberately late, opposite FIFO sample */
     }else if(mode==3){
-        assert(enabled && !rx && !spi.user.usr_addr && n<=1 && cmd==n);
-        unsigned m=spi.user.usr_mosi?spi.ms_dlen.val+1:0;
+        assert(enabled && !rx && !active.user.usr_addr && n<=1 && cmd==n);
+        unsigned m=active.user.usr_mosi?active.ms_dlen.val+1:0;
         assert((m&7)!=1 && m<=512);
         for(unsigned j=0;j<(m+31)/32;j++)assert(spi.data_buf[j].val==UINT32_MAX);
         wake+=n+m;
@@ -120,28 +138,32 @@ static void transfer(void){
         assert(enabled && n==9 && cmd==((header<<1)|__builtin_parity(header)) && rx==3);
     }else if(i==1){
         if(mode==4){ /* write */
-            assert(enabled && n==3 && cmd==(2|(word>>31)) && spi.user.usr_addr && rx==3);
-            assert(spi.addr.val==((word<<1)|__builtin_parity(word)));
+            assert(enabled && n==3 && cmd==(2|(word>>31)) && active.user.usr_addr && rx==3);
+            assert(active.addr.val==((word<<1)|__builtin_parity(word)));
             spi.data_buf[0].val=(tail<<5)|31;
         }else{
             bool early=mode==6;
             bool special=s_rvswd_narrow&&!early;
-            assert(enabled!=special && !spi.user.usr_addr && rx==36U+early);
+            assert(enabled==(!special||!miss_clock) && !active.user.usr_addr && rx==36U+early);
             assert(n==(early?1:special?0:2) && cmd==(!early&&!special));
             uint32_t x=early?((reply>>1)|0x80000000U):reply;
             spi.data_buf[0].val=__builtin_bswap32(x);
             spi.data_buf[1].val=early?((reply<<7)|(tail<<3)|7):((tail<<4)|15);
         }
-    }else assert(i==2 && enabled && n==3 && cmd==6 && !rx && !spi.user.usr_addr);
+    }else assert(i==2 && enabled && n==3 && cmd==6 && !rx && !active.user.usr_addr);
 }
 static unsigned esp_cpu_get_cycle_count(void){
-    if(spi.cmd.update && fail_at!=1000){updates++;spi.cmd.val=0;}
+    if(spi.cmd.update && updates!=fail_update){
+        /* UPDATE latches APB registers. USR can reuse the latched values. */
+        active=spi;updates++;spi.cmd.val=0;
+        if(updates==cancel_update)pending=true;
+    }
     if(spi.cmd.usr && launches!=fail_at){transfer();spi.cmd.val=0;}
     return now++;
 }
 """
-source += functions(SPI, "tw_route", "tw_data_enable", "tw_update", "tw_fault", "tw_launch",
-                    "tw_wait", "tw_start", "tw_transfer")
+source += functions(SPI, "tw_route", "tw_data_enable", "tw_cancelled", "tw_updated", "tw_apply",
+                    "tw_fault", "tw_sync", "tw_trigger", "tw_launch", "tw_wait", "tw_start", "tw_configure")
 source += functions(CJ, "cjtag_rate_ok", "cjtag_counter_index", "cjtag_counter_read", "cjtag_spi_ready",
                     "cjtag_pair", "cjtag_scan", "cjtag_gpio_execute", "cjtag_tap_shift")
 source += functions(RV, "rvswd_narrow_handoff", "rvswd_wake_spi", "rvswd_frame_spi", "probex_wch_rvswd_run")
@@ -149,6 +171,7 @@ source += r"""
 static void reset(void){
     launches=glitches=updates=runs=driver_reads=direct_reads=0;fail_at=cancel_after=999;now=UINT32_MAX-3;
     s_rv_spi.faulted=s_cj_spi.faulted=cancel=stopped=false;spi.cmd.val=0;
+    assert(!locked && !drive);probes=0;bad_count=fail_update=cancel_update=999;miss_clock=pending=false;
     clk=data=true;tw_route(ESP_PIN_TCK,FSPICLK_OUT_IDX,false);tw_data_enable(false);
 }
 int main(void){
@@ -184,6 +207,10 @@ int main(void){
     reset();mode=0;cancel=true;assert(!cjtag_gpio_execute(pairs,NULL,8)&&!launches&&!enabled);
     reset();fail_at=4;assert(!cjtag_gpio_execute(pairs,NULL,8)&&launches==4&&!enabled);
     assert(!cjtag_gpio_execute(pairs,NULL,8)&&launches==4&&s_cj_spi.faulted);
+    reset();bad_count=3;uint8_t invalid=0;
+    assert(!cjtag_gpio_execute(pairs,&invalid,8)&&launches==4&&!enabled&&s_cj_spi.faulted);
+    reset();cancel_update=2;
+    assert(!cjtag_gpio_execute(pairs,NULL,8)&&launches==1&&updates==2&&!enabled);
     reset();mode=2;cancel_after=5;
     assert(!cjtag_tap_shift(NULL,NULL,8,false)&&launches==5&&updates==1&&!enabled);
     mode=3;
@@ -193,7 +220,7 @@ int main(void){
     }
     uint8_t symbols[52];word=0x95;
     for(mode=4;mode<=6;mode++)for(unsigned i=0;i<512;i++){
-        reset();narrow=0;s_rvswd_narrow=i&1;header=((i>>1)&254)|(mode==4);
+        reset();narrow=0;miss_clock=i&2;s_rvswd_half=(i&4)?8:80;s_rvswd_narrow=i&1;header=((i>>1)&254)|(mode==4);
         word=word*1664525U+1013904223U;reply=~word;tail=i&(mode==4?7:15);
         const uint32_t *p=mode==4?&word:NULL;
         wch_rvswd_short_symbols(symbols,header,p,mode==6);
@@ -202,21 +229,23 @@ int main(void){
         assert(cap.payload==(mode==4?0:reply) && cap.tail==(tail<<4));
         assert(!enabled && !stopped && launches==3 && narrow==(mode==5&&s_rvswd_narrow));
     }
-    for(mode=4;mode<=6;mode++)for(unsigned i=1;i<=3;i++){
-        reset();s_rvswd_narrow=true;cancel_after=i;
+    for(mode=4;mode<=6;mode++)for(unsigned i=0;i<6;i++){
+        reset();s_rvswd_narrow=true;
+        if(i<3) cancel_after=i+1; else cancel_update=i-2;
         const uint32_t *p=mode==4?&word:NULL;
         header=0x40|(mode==4);
         wch_rvswd_short_symbols(symbols,header,p,mode==6);
         wch_rvswd_capture_t cap={0x123,0xab};
         assert(probex_wch_rvswd_run(symbols,52,true,p,&cap)==PROBER_STATUS_CANCELLED);
-        assert(launches==i && stopped && !enabled && !glitches && cap.payload==0x123 && cap.tail==0xab);
+        assert(launches==(i<3?i+1:i-3) && stopped && !enabled && !glitches && cap.payload==0x123 && cap.tail==0xab);
     }
-    mode=6;
-    for(unsigned i=0;i<4;i++){
-        reset();fail_at=i==3?1000:i;
+    for(mode=5;mode<=6;mode++)for(unsigned i=0;i<6;i++){
+        reset();s_rvswd_narrow=true;
+        wch_rvswd_short_symbols(symbols,header,NULL,mode==6);
+        if(i<3) fail_at=i; else fail_update=i-3;
         wch_rvswd_capture_t cap={0x123,0xab};
         assert(probex_wch_rvswd_run(symbols,52,true,NULL,&cap)==PROBER_STATUS_IO_FAULT);
-        assert(launches==(i==3?0:i) && stopped && glitches==2 && !enabled && cap.payload==0x123 && cap.tail==0xab);
+        assert(launches==i%3 && !drive && !locked && stopped && glitches==2 && !enabled && cap.payload==0x123 && cap.tail==0xab);
     }
     reset();cancel=true;assert(probex_wch_rvswd_run(NULL,99,false,NULL,NULL)==PROBER_STATUS_CANCELLED&&!launches);
     puts("C6 SPI2: PCNT routing and wrap, cJTAG UPDATE reuse, 1-151 bits, RVSWD short frames, wake, narrow, cancel, timeout and no replay passed");
