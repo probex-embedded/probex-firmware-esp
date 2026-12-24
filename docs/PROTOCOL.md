@@ -63,6 +63,16 @@ Supported debug clock steps:
 - **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**). A regular slot spans 12 reference periods. Open-drain rise time limits the usable rate.
 - **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (upper bound, rounded down to an available divider rate and reported in integer Hz)
 
+### SEGGER RTT push over SWD
+
+Arm tunnel `0x03` v1.2 adds opcode `0x10` for one up-channel. One-shot up/down transfers still use `0x08`. All fields below are little-endian.
+
+- Start with a 16-byte body `<IIHBBI` containing the word-aligned control block address, SWD clock in Hz, maximum data bytes per frame (1 to negotiated body limit minus 12, up to 4080 on C6), AP index, channel (0–15) and idle poll interval (1–1000 ms). Success returns an empty normal response.
+- Read pushes with the start tag, opcode `0x10` and flags `0x0B`. The prefix `<HHII` contains byte count, zero, sampled WrOff and updated RdOff, followed by the bytes. Empty polls send nothing. A terminal error has flags `0x07`, nonzero status and no body.
+- Stop with an empty request using the same opcode and a fresh tag. Drain any earlier pushes until the matching normal response. Its `<III` fields count idle polls, frames and payload bytes modulo 2³². Only stop and session reset are accepted during streaming. Disconnect also ends the subscription.
+
+Keep the RAM region reserved and use a single reader. The probe caches the header and descriptor, polls both cursors when idle and rechecks metadata every 32 polls, on cursor changes and before committing RdOff. A conflicting change terminates the stream. The probe advances RdOff before host receipt, so disconnects can lose in-flight data.
+
 ## 3. Bluetooth LE Wi-Fi Provisioning
 
 - Framework: Espressif `espressif/network_provisioning` over **NimBLE**

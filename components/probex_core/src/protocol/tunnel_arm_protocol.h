@@ -22,6 +22,7 @@
 #define ARM_OP_SWJ_PINS            0x0DU
 #define ARM_OP_NATIVE_DEBUG        0x0EU
 #define ARM_OP_STRICT_DUMP          0x0FU
+#define ARM_OP_RTT_STREAM           0x10U
 
 #ifdef PROBEX_ENABLE_ARM_NATIVE_DEBUG
 uint32_t tunnel_arm_native_actions(void);

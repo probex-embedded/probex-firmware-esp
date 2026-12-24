@@ -737,6 +737,13 @@ static bool close_swd_batch(void (*release)(void))
         uint32_t status;
         restored = dap_write(DP_SELECT_W, s_mem_ap_select) && dap_write(AP_CSW_W, s_saved_rp2350_csw) &&
                    dap_read_pair(DP_RDBUFF_R, DP_CTRL_STAT_R, &status) && !(status & DP_STICKY_ERRORS);
+#if defined(ESP_PLATFORM)
+        /* TCP disconnect can cancel dap_word even during cleanup. Keep the
+         * AP and saved CSW until engine reset consumes the cancellation
+         * and calls arm_dap_close_batch again, before admitting a client. */
+        if (!restored && probex_transport_protocol_reset_pending())
+            return false;
+#endif
         s_saved_rp2350_csw = 0U;
     }
 #if !defined(ESP_PLATFORM)

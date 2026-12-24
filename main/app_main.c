@@ -12,6 +12,7 @@
 #include "lwip/tcpip.h"
 #include "mdns_service.h"
 #include "probex_pal.h"
+#include "probex_stream.h"
 #include "probex_transport.h"
 #include "probex_watchdog.h"
 #include "sdkconfig.h"
@@ -71,7 +72,12 @@ static void probex_engine_task(void *arg)
         probex_board_poll(false);
         probex_watchdog_progress();
         if (!busy && !tunnel_spi_deferred()) {
-            probex_esp_transport_wait(10U);
+            /* Service queued stream TX immediately. Empty subscriptions sleep
+             * for one tick and can still be woken by a stop request. */
+            if (!probex_stream_is_active())
+                probex_esp_transport_wait(10U);
+            else if (probex_transport_tx_ready())
+                probex_esp_transport_wait(1U);
         }
     }
 }
