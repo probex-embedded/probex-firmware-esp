@@ -539,6 +539,7 @@ probex_status_t arm_dap_batch_select_target(uint32_t targetsel, bool wake, uint6
     return PROBER_STATUS_OK;
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool dap_word(uint8_t request, uint32_t *value)
 {
     uint8_t ack = 0U;
@@ -625,9 +626,8 @@ static bool mem_ap_configure(uint8_t ap, bool increment)
     return desired == csw || dap_write(AP_CSW_W, desired);
 }
 
-#ifdef PROBEX_ENABLE_ARM_STRICT_DUMP
+/* Both posted reads and writes pass through here within a TAR window. */
 PROBER_DEBUG_RAMFUNC
-#endif
 static bool dap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
 {
     if (probex_board_info()->swd_burst_irq_safe) {
@@ -649,6 +649,7 @@ static inline unsigned mem_ap_burst_words(uint32_t hz)
     return hz < 1000000U ? 0U : MIN(MEM_AP_BURST_WORDS, hz / 625000U);
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool mem_ap_read_words(uint32_t address, unsigned words, uint8_t *data, unsigned burst_words, bool rtt)
 {
     if ((rtt || probex_board_info()->arm_mem_burst_all_rates) && probex_swd_rtt_read_burst != NULL && words != 0U) {
@@ -684,6 +685,7 @@ static bool mem_ap_read_words(uint32_t address, unsigned words, uint8_t *data, u
     return true;
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool mem_ap_write_words(unsigned words, const uint8_t *data, unsigned burst_words)
 {
     /* The all-rate backend stages even unaligned USB data in its own DMA
@@ -973,6 +975,7 @@ probex_status_t arm_dap_sample_end(uint8_t ap, bool park)
     return restored ? PROBER_STATUS_OK : swd_fault();
 }
 
+PROBER_DEBUG_RAMFUNC
 static __attribute__((optimize("Os")))
 probex_status_t dap_memory(uint32_t hz, uint8_t ap, uint32_t address, unsigned words,
                                   const uint8_t *write_data, uint8_t *read_data, bool keep_open,

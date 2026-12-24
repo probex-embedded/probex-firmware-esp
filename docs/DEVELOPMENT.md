@@ -56,6 +56,8 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
 | `PROBEX_SWD_SPI_FAST` | `y` | Use the SPI2 FIFO directly. Disable to run ESP-IDF polling transactions. |
+| `PROBEX_SWD_BURST_IDLE` | `y` | With direct FIFO and combined ACK, prefix the next MEM-AP read request with the preceding read's two idle clocks. The last read retains its trailing idle. |
+| `PROBEX_SWD_DEDIC_READ` | `y` when available | Use dedicated GPIO for consecutive DRW reads at 20 MHz. Disable for the SPI2 baseline. |
 | `PROBEX_SWD_DIAGNOSTICS` | `n` | Keep SWD ACK counters and the first error in RAM for bench tests. |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
 | `PROBEX_TWOWIRE_SPI` | `y` | Use SPI2 with PCNT for cJTAG and SPI2 for RVSWD. Disable for the GPIO paths up to 1 MHz. |
@@ -114,7 +116,11 @@ Run `python3 tests/test_c6_twowire_spi.py`, `python3 tests/test_c6_rvswd.py` and
 
 In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI command phase](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases). One optional leading idle clock extends the command to 9 bits. The probe releases SWDIO and samples four clocks for reads (turnaround and three ACK bits) or five for writes (one more turnaround). There are no dummy clocks. Firmware checks ACK and ORUNDETECT before deciding whether to transfer data. A failed SPI transaction ends the exchange without replaying the request.
 
-SWD packets and raw sequences use SPI2 at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+SPI2 supports SWD packets and raw sequences at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+
+The experimental dedicated GPIO path requires a fixed 160 MHz CPU, GPIO6/7, the fast SPI2 backend and diagnostics off. SPI2 stays acquired for setup, the first posted read, RDBUFF, status and writes. Only multiword DRW read bursts switch the pads to the dedicated GPIO matrix. Allocation failure leaves the burst on SPI2. The IRAM assembly loop masks local interrupts for up to four words, then restores the saved MIE bit before preparing the next group. It processes a final group of one to three words without padding. The loop checks cancellation at group boundaries and stores only validated words. It combines each previous sample with the accumulator while clocking the next bit and checks parity before storing. A bad ACK or parity error stops the burst without replay. The eight instruction slots per data bit target 20 MHz. Timing and the 1 MB/s throughput goal still need hardware validation.
+
+ESP-IDF loads the SWD MEM-AP burst loops, packet handling and SPI2 wire functions into IRAM at boot. Session setup and networking still depend on flash. After the default C6 build, run `python3 tests/check_swd_iram.py build-c6/probex_esp.elf --dedicated` in the ESP-IDF environment to check the linked sections.
 
 With `CONFIG_PROBEX_SWD_SPI_FAST` enabled, ESP-IDF acquires SPI2 and sets up the clock and pins. SWD accesses the FIFO while it owns the bus. Each phase waits for UPDATE and USR to finish. A 10 ms timeout blocks subsequent transfers until reacquisition. TX lengths with a one-bit remainder modulo eight still use the driver's one-bit command followed by data. The packet engine checks each ACK before starting the write data phase. The FIFO path and request combining can be disabled independently.
 

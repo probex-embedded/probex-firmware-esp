@@ -43,6 +43,15 @@ menu "ProbeX ESP Configuration"
             IDF transaction for every short transfer. Disable to compare
             against the polling driver.
 
+    config PROBEX_SWD_BURST_IDLE
+        bool "Fold SWD read burst idle clocks into the next request"
+        depends on PROBEX_SWD_SPI_FAST && PROBEX_SWD_COMBINE_REQUEST_ACK
+        default y
+        help
+            During consecutive MEM-AP reads, transmit the two low idle bits
+            as part of the following SPI2 command. The last read still drives
+            its own idle clocks. Disable for separate idle transactions.
+
     config PROBEX_SWD_DIAGNOSTICS
         bool "Record SWD ACKs and the first wire error (bench only)"
         depends on IDF_TARGET_ESP32C6
@@ -51,6 +60,17 @@ menu "ProbeX ESP Configuration"
             Keep counters and first-error metadata in RAM. Read or clear them
             via the diagnostic control command. No target data is retained.
             The extra instrumentation changes packet timing.
+
+    config PROBEX_SWD_DEDIC_READ
+        bool "Use dedicated GPIO assembly for 20 MHz SWD read bursts"
+        depends on PROBEX_SWD_SPI_FAST && !PROBEX_SWD_DIAGNOSTICS
+        depends on ESP_DEFAULT_CPU_FREQ_MHZ_160 && !PM_ENABLE
+        default y
+        help
+            Experimental ESP32-C6 fast path for native GPIO6/7. Mask local
+            interrupts for up to four DRW reads at a time. Keep SPI2 for
+            setup, posted-read drain, writes and unsupported configurations.
+            Disable to use SPI2 throughout the session.
 
     config PROBEX_TWOWIRE_SPI
         bool "Use SPI2 for cJTAG OScan1 and WCH RVSWD"

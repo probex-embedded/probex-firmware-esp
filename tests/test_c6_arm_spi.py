@@ -113,7 +113,7 @@ static int spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t
    if(t->flags&SPI_TRANS_VARIABLE_CMD){
      int cmd_len=((spi_transaction_ext_t*)t)->command_bits;
      assert(t->flags==(SPI_TRANS_VARIABLE_CMD|SPI_TRANS_USE_RXDATA));
-     assert((cmd_len==8||cmd_len==9)&&(t->rxlength==4||t->rxlength==5));
+     assert((cmd_len==8||cmd_len==9||cmd_len==10)&&(t->rxlength==4||t->rxlength==5));
      phase_len[phase_count]=cmd_len;
      phase_drive[phase_count]=true;
      mosi[phase_count++]=t->cmd;
@@ -315,11 +315,17 @@ static void check_swd_burst(void){
  uint32_t data[words];
  reset_swd(1);
  for(unsigned i=0;i<words;i++){
-   spi_reply(4*i+1,1,0x10203040U+i);
+   spi_reply((CONFIG_PROBEX_SWD_BURST_IDLE?3:4)*i+1,1,0x10203040U+i);
  }
  assert(probex_swd_mem_ap_burst(words,NULL,(void*)data));
  int reads=swd_transfers;
- assert(reads==words*(request_transfers+2));
+ if(CONFIG_PROBEX_SWD_BURST_IDLE){
+   assert(reads==2*words+1 && phase_count==3*words+1);
+   for(unsigned i=0;i<words;i++){
+     assert(phase_len[3*i]==(i?10:8) && mosi[3*i]==(i?0x27c:0x9f));
+   }
+   assert(phase_len[3*words]==2 && !mosi[3*words]);
+ }else assert(reads==words*(request_transfers+2));
  reset_swd(1);
  for(unsigned i=0;i<words;i++)phase_data[3*i+1]=1;
  assert(probex_swd_mem_ap_burst(words,(void*)data,NULL));
@@ -501,6 +507,7 @@ class C6ArmSpi(unittest.TestCase):
                                     "-fsanitize=undefined","-fno-sanitize-recover=undefined",
                                     f"-DCONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK={combine}",
                                     f"-DCONFIG_PROBEX_SWD_SPI_FAST={fast}",
+                                    f"-DCONFIG_PROBEX_SWD_BURST_IDLE={int(combine and fast and not diag)}",
                                     *(["-DPROBEX_SWD_DIAGNOSTICS=1"] if diag else []),
                                     "main.c","-o","test"], cwd=root, check=True)
                     subprocess.run(["./test"], cwd=root, check=True)
