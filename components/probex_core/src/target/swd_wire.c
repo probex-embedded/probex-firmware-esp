@@ -64,13 +64,14 @@ void swd_diag_sticky(uint32_t ctrl)
 
 static inline __attribute__((always_inline))
 bool packet_transfer(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
-                     unsigned idle, bool lead_idle)
+                     unsigned idle, unsigned lead_idle)
 #else
 PROBER_DEBUG_RAMFUNC
 bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
-                     unsigned idle, bool lead_idle)
+                     unsigned idle, unsigned lead_idle)
 #endif
 {
+    if (lead_idle > 2U) return false;
     const uint8_t header = 0x81U | ((request & 15U) << 1U) | (__builtin_parity(request & 15U) << 5U);
     const bool read = (request & SWD_REQ_READ) != 0U;
     uint32_t response;
@@ -122,7 +123,7 @@ bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *
 #ifdef PROBEX_SWD_DIAGNOSTICS
 PROBER_DEBUG_RAMFUNC
 bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
-                     unsigned idle, bool lead_idle)
+                     unsigned idle, unsigned lead_idle)
 {
     const uint32_t now = probex_pal_cycles32_now();
     s_previous = s_started ? now - s_started : 0U;

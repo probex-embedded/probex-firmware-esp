@@ -24,4 +24,5 @@ jobs:
             idf.py -B build-esp32c6 \
               -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32c6" \
               set-target esp32c6 &&
-            idf.py -B build-esp32c6 build
+            idf.py -B build-esp32c6 build &&
+            python3 tests/check_swd_iram.py build-esp32c6/probex_esp.elf --dedicated

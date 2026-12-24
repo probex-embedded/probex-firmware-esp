@@ -9,6 +9,7 @@ idf_component_register(
         "board_esp/esp_board_profile.c"
         "board_esp/esp_jtag.c"
         "board_esp/esp_arm.c"
+        "board_esp/esp_swd_dedic.S"
         "board_esp/esp_cjtag.c"
         "board_esp/esp_wch.c"
         "board_esp/esp_spi.c"

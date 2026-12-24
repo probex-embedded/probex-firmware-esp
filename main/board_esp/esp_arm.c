@@ -21,6 +21,9 @@
 #if CONFIG_PROBEX_SWD_SPI_FAST
 #include "esp_swd_spi.h"
 #endif
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+#include "esp_swd_dedic.h"
+#endif
 
 enum {
     SWJ_CLOCK = 1U << 0,
@@ -119,6 +122,9 @@ static bool spi_swd_init(uint32_t hz)
 #endif
     s_spi_bus_acquired = true;
     s_spi_swd_active = true;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    swd_dedic_prepare(hz, idle_high);
+#endif
     return true;
 }
 
@@ -131,7 +137,12 @@ void esp_arm_park(void)
     probex_pal_irq_unlock(irq);
 
     if (prev == ESP_ARM_NONE) return;
-    if (s_spi_swd_active) spi_swd_deinit();
+    if (s_spi_swd_active) {
+        spi_swd_deinit();
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+        swd_dedic_release();
+#endif
+    }
     if (prev == ESP_ARM_JTAG) {
         esp_jtag_release();
         return;
@@ -380,15 +391,45 @@ bool probex_swd_transfer(uint32_t hz, bool select_swd, uint8_t request, uint32_t
     return ok;
 }
 
-bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+/* Called once per group after masking interrupts, before any wire activity. */
+IRAM_ATTR bool esp_swd_dedic_active(void)
+{
+    return s_link == ESP_ARM_SWD && !probex_transport_protocol_reset_pending();
+}
+#endif
+
+IRAM_ATTR bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
 {
     if (s_link != ESP_ARM_SWD) return false;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* Let SPI2 prime the posted read. Never replay a DRW after a wire error. */
+    if (!write_data && read_data && words > 1U && s_spi_swd_active &&
+        !s_swd_spi_fault && swd_dedic_begin()) {
+        const bool ok = swd_dedic_read_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                             read_data, words);
+        swd_dedic_end();
+        return ok;
+    }
+#endif
     const bool write = (write_data != NULL);
     const uint8_t req = write ? 0x0DU : 0x0FU;
+    /* Only defer idle inside this burst. SPI2 sends the low bits first,
+     * so each subsequent 10-bit command starts with the two idle clocks.
+     * Keep the ACK and parity checks before issuing the next request. */
+#if CONFIG_PROBEX_SWD_BURST_IDLE
+    const bool fold_idle = !write && s_spi_swd_active && words > 1U;
+#else
+    const bool fold_idle = false;
+#endif
     for (unsigned i = 0; i < words; ++i) {
         uint32_t w = write ? probex_load_le32(write_data + i * 4U) : 0U;
-        uint8_t ack = 0U;
-        if (!probex_swd_exchange(req, &w, &ack) || ack != 0x01U) return false;
+        uint8_t ack = SWD_NO_ACK;
+        const unsigned lead = fold_idle && i != 0U ? 2U : 0U;
+        const unsigned idle = fold_idle && i + 1U < words ? 0U : 2U;
+        if (s_link != ESP_ARM_SWD ||
+            !swd_wire_packet(s_half, req, &w, &ack, idle, lead) || ack != SWD_ACK_OK)
+            return false;
         if (!write && read_data) probex_store_le32(read_data + i * 4U, w);
     }
     return true;
