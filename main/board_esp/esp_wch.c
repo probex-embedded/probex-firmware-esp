@@ -5,7 +5,12 @@
 /* Direct, open-drain SDI and bare-wire RVSWD for ESP32-C6. */
 #include "board_hal.h"
 #include "board_pins.h"
+#if CONFIG_PROBEX_TWOWIRE_SPI
+#include "esp_twowire_spi.h"
+#else
 #include "driver/dedic_gpio.h"
+#include "hal/dedic_gpio_cpu_ll.h"
+#endif
 #include "driver/gpio.h"
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_rx.h"
@@ -14,7 +19,6 @@
 #include "esp_gpio_fast.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "hal/dedic_gpio_cpu_ll.h"
 #include "probex_pal.h"
 #include "probex_pin_arbiter.h"
 #include "probex_transport.h"
@@ -149,6 +153,9 @@ static inline bool wch_active(enum esp_wch_wire wire)
     return s_owner == wire && !probex_transport_protocol_reset_pending();
 }
 
+#if CONFIG_PROBEX_TWOWIRE_SPI
+static esp_twowire_spi_t s_rv_spi;
+#else
 /* Dedicated GPIO uses CPU-local CSRs on the single-core C6. Reserve
  * channels through IDF and touch only the assigned bits, including OE. */
 static dedic_gpio_bundle_handle_t s_rv_bundle;
@@ -205,6 +212,8 @@ fail:
     return false;
 }
 
+#endif
+
 static probex_status_t wch_start(enum esp_wch_wire wire, uint32_t bit_hz, bool narrow)
 {
     if (ESP_PIN_DATA_NOE >= 0) return PROBER_STATUS_UNAVAILABLE;
@@ -235,7 +244,11 @@ static probex_status_t wch_start(enum esp_wch_wire wire, uint32_t bit_hz, bool n
     } else {
         s_rvswd_half = esp_ceil_div_u32(hz, 2U * bit_hz);
         s_rvswd_narrow = narrow;
+#if CONFIG_PROBEX_TWOWIRE_SPI
+        if (!tw_open(&s_rv_spi, bit_hz, true)) {
+#else
         if (!rvswd_init()) {
+#endif
             s_owner = WCH_PARKED;
             return PROBER_STATUS_UNAVAILABLE;
         }
@@ -254,11 +267,15 @@ static void wch_stop(enum esp_wch_wire wire)
     probex_pal_irq_unlock(irq);
 
     if (s_rmt_active) sdi_rmt_deinit();
+#if CONFIG_PROBEX_TWOWIRE_SPI
+    tw_close(&s_rv_spi);
+#else
     if (s_rv_bundle) {
         rvswd_output(false);
         (void)dedic_gpio_del_bundle(s_rv_bundle);
         s_rv_bundle = NULL;
     }
+#endif
     esp_fast_gpio_output(ESP_PIN_TMS, false);
     esp_fast_gpio_output(ESP_PIN_TCK, false);
 #if ESP_PIN_DATA_NOE >= 0
@@ -403,14 +420,99 @@ probex_status_t probex_wch_sdi_data0_batch(uint32_t *read, const uint8_t *write,
     return abstractcs ? sdi_exchange(0x16U, 0U, abstractcs, false) : PROBER_STATUS_OK;
 }
 
-/* RVSWD: bare-wire, software-controlled turnaround. */
+/* RVSWD short frames on a shared, directly connected DATA pin. */
 probex_status_t probex_wch_rvswd_start(uint32_t clock_hz, bool narrow_reply)
 {
-    if (clock_hz > ESP_WCH_RVSWD_MAX_HZ || !wch_rvswd_clock_supported(clock_hz)) return PROBER_STATUS_INVALID_ARGUMENT;
+    if (!wch_rvswd_clock_supported(clock_hz)) return PROBER_STATUS_INVALID_ARGUMENT;
     return wch_start(WCH_RVSWD, clock_hz, narrow_reply);
 }
 void probex_wch_rvswd_stop(void) { wch_stop(WCH_RVSWD); }
 
+#if CONFIG_PROBEX_TWOWIRE_SPI
+/* In narrow mode the target can start driving *at* the rising edge of
+ * slot 13. SPI releases on the next falling edge. Generate only these
+ * two control clocks in GPIO and leave DATA disconnected during RX. */
+static void IRAM_ATTR rvswd_narrow_handoff(void)
+{
+    const uint32_t half = s_rvswd_half;
+    esp_fast_gpio_set(ESP_PIN_TCK, true);
+    esp_fast_gpio_set(ESP_PIN_TMS, true);
+    (void)gpio_output_enable(ESP_PIN_TCK);
+    (void)gpio_output_enable(ESP_PIN_TMS);
+    const uint32_t irq = probex_pal_irq_lock();
+    esp_fast_gpio_set(ESP_PIN_TCK, false);
+    esp_fast_gpio_set(ESP_PIN_TMS, false);
+    esp_delay_cycles(half);
+    esp_fast_gpio_set(ESP_PIN_TCK, true);
+    esp_delay_cycles(half);
+    esp_fast_gpio_set(ESP_PIN_TCK, false);
+    esp_fast_gpio_set(ESP_PIN_TMS, true);
+    esp_delay_cycles(half);
+    esp_fast_gpio_set(ESP_PIN_TCK, true);
+    esp_fast_gpio_output(ESP_PIN_TMS, false);
+    probex_pal_irq_unlock(irq);
+    esp_rom_gpio_connect_out_signal(ESP_PIN_TCK, FSPICLK_OUT_IDX, false, false);
+    tw_data_enable(false);
+    tw_data_route();
+}
+
+static bool rvswd_wake_spi(unsigned clocks)
+{
+    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    while (clocks) {
+        const unsigned n = clocks > 512U ? 512U : clocks;
+        const unsigned cmd = (n & 7U) == 1U; /* Avoid a one-bit data remainder. */
+        const spi_user_reg_t user = {.sio = 1, .usr_mosi = n > cmd, .usr_command = cmd};
+        hw->user.val = user.val;
+        if (cmd) {
+            spi_ll_set_command_bitlen(hw, 1);
+            spi_ll_set_command(hw, 1, 1, false);
+        }
+        if (n > cmd) {
+            hw->ms_dlen.val = n - cmd - 1U;
+            for (unsigned i = 0; i < (n - cmd + 31U) / 32U; ++i) hw->data_buf[i].val = UINT32_MAX;
+        }
+        if (!tw_start(&s_rv_spi)) return false;
+        clocks -= n;
+    }
+    return true;
+}
+
+static bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch_rvswd_capture_t *result)
+{
+    unsigned header = 0;
+    for (unsigned i = 0; i < 9U; ++i) header = (header << 1) | symbols[i];
+    if (!tw_transfer(&s_rv_spi, header, 9, NULL, 3)) return false;
+
+    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    if (payload) {
+        /* 01 + 32 payload bits + parity occupy CMD[3] and ADDR[32].
+         * This leaves the data phase free for all three reply bits. */
+        const uint32_t addr = (*payload << 1) | symbols[46];
+        if (!tw_transfer(&s_rv_spi, 2U | (*payload >> 31), 3, &addr, 3)) return false;
+        result->payload = 0;
+        result->tail = (hw->data_buf[0].val & 0xe0U) >> 1;
+    } else {
+        const bool early = symbols[13] == WCH_RVSWD_RELEASE;
+        if (early) {
+            if (!tw_transfer(&s_rv_spi, 0, 1, NULL, 37)) return false;
+        } else if (s_rvswd_narrow) {
+            rvswd_narrow_handoff();
+            if (!tw_transfer(&s_rv_spi, 0, 0, NULL, 36)) return false;
+            tw_data_enable(true);
+        } else if (!tw_transfer(&s_rv_spi, 1, 2, NULL, 36)) return false;
+        /* MSB first within each FIFO byte. Skip the extra turnaround
+         * sample for early release, carrying the last payload bit across. */
+        const uint32_t lo = __builtin_bswap32(hw->data_buf[0].val);
+        const uint8_t hi = hw->data_buf[1].val;
+        result->payload = early ? (lo << 1) | (hi >> 7) : lo;
+        result->tail = (hi << early) & 0xf0U;
+    }
+    /* Slots 50, 51 and stop. D_POL returns DATA high with CLK high. */
+    return tw_transfer(&s_rv_spi, 6, 3, NULL, 0);
+}
+
+#else
 /* Schedule both phases against one CPU cycle counter. Count loop overhead
  * inside the half-period. Rebase after stalls instead of catching up with
  * a runt pulse. Signed subtraction also handles a counter wrap mid-frame. */
@@ -484,11 +586,35 @@ static IRAM_ATTR probex_status_t rvswd_frame_gpio(const uint8_t *symbols,
     return PROBER_STATUS_OK;
 }
 
+#endif
+
 probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bool stop,
                                      const uint32_t *write_payload, wch_rvswd_capture_t *capture)
 {
+    if (symbols) {
+        if (!capture || clocks != WCH_RVSWD_SHORT_FRAME_SLOTS || !stop) return PROBER_STATUS_INVALID_ARGUMENT;
+    } else if (write_payload || capture || !clocks) {
+        return PROBER_STATUS_INVALID_ARGUMENT;
+    }
+#if CONFIG_PROBEX_TWOWIRE_SPI
+    probex_transport_poll_during_transfer();
+    if (!wch_active(WCH_RVSWD)) return PROBER_STATUS_CANCELLED;
+    wch_rvswd_capture_t staged;
+    tw_data_enable(true);
+    esp_delay_cycles(4U * s_rvswd_half);
+    const bool ok = symbols ? rvswd_frame_spi(symbols, write_payload, &staged) : rvswd_wake_spi(clocks);
+    if (ok) esp_delay_cycles(s_rvswd_half);
+    tw_data_enable(false);
+    if (!ok) {
+        const bool fault = s_rv_spi.faulted;
+        wch_stop(WCH_RVSWD);
+        return fault ? PROBER_STATUS_IO_FAULT : PROBER_STATUS_CANCELLED;
+    }
+    if (!wch_active(WCH_RVSWD)) return PROBER_STATUS_CANCELLED;
+    if (capture) *capture = staged;
+    return PROBER_STATUS_OK;
+#else
     if (!symbols) {
-        if (write_payload || capture || clocks == 0U) return PROBER_STATUS_INVALID_ARGUMENT;
         const uint32_t irq = probex_pal_irq_lock();
         if (!wch_active(WCH_RVSWD)) { probex_pal_irq_unlock(irq); return PROBER_STATUS_CANCELLED; }
         rvswd_data(true);
@@ -507,8 +633,8 @@ probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bo
         probex_pal_irq_unlock(irq);
         return PROBER_STATUS_OK;
     }
-    if (!capture || clocks != WCH_RVSWD_SHORT_FRAME_SLOTS || !stop) return PROBER_STATUS_INVALID_ARGUMENT;
     return rvswd_frame_gpio(symbols, write_payload, capture);
+#endif
 }
 
 probex_status_t probex_wch_rvswd_data1_triple(uint32_t data[2], bool write, bool allow_pullup_ack,

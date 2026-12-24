@@ -78,8 +78,8 @@ Viewed from the top with the PCB antenna pointing **up** (USB-C connectors at th
 | **RISC-V & Arm JTAG** | **20 MHz** | PARLIO TX data lanes + RX (two TX samples per TCK), exact GPIO tails; common DMI/DAP: single 40/48/56/64-clock transfers | No |
 | **Arm SWD** | **20 MHz** | SPI2 3-wire half-duplex, polled FIFO (no DMA) (`FSPICLK=6`, `FSPID=7` native IO_MUX) | No |
 | **WCH SDI** | **10 MHz** | RMT TX+RX open-drain (`PLL_F80M`, 12.5 ns/tick) | No |
-| **WCH RVSWD** | **1 MHz** | Direct GPIO | No |
-| **cJTAG (OScan1)** | **1 MHz** | Direct GPIO | No |
+| **WCH RVSWD** | **10 MHz** | SPI2 | No |
+| **cJTAG (OScan1)** | **10 MHz** | SPI2 + PCNT | No |
 | **Hardware SPI2 (`0x11`)** | `x1`/`x2` up to 80 MHz spec | SPI2 + GDMA (`6/7/2`, `CS#=18`) | No |
 
 > **Verification status:** All rates are requested/nominal, not measured guarantees. The direct-wired board is fixed 3.3 V and has no target-side VTref measurement or level conversion; use 3.3 V targets only. Scope timing, signal integrity, and real-target tests are required before claiming the upper rates.

@@ -30,8 +30,8 @@
 | `0x01` | RISC-V Debug | SBA、抽象寄存器/内存读写、Progbuf、触发器 |
 | `0x02` | Raw JTAG | 4 线 IEEE 1149.1 扫描（最高 **20 MHz**，PARLIO TX+RX DMA） |
 | `0x03` | Arm CoreSight | SWD（SPI2 3 线）与 JTAG-DP（PARLIO），最高 **20 MHz** |
-| `0x04` | WCH Direct | SDI（参考频率最高 **10 MHz**，RMT）与 RVSWD（最高 **1 MHz**，专用 GPIO） |
-| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1（直连 GPIO，请求最高 **1 MHz**） |
+| `0x04` | WCH Direct | SDI（参考频率最高 **10 MHz**，RMT）与 RVSWD（最高 **10 MHz**，SPI2） |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1（TCKC 最高 **10 MHz**，SPI2 + PCNT） |
 | `0x11` | 硬件 SPI2 | 原生 FSPI IO_MUX `x1`/`x2` GDMA 传输（已移除 QSPI） |
 | `0x80` | 私有 GPIO/复位 | 6 路逻辑 GPIO（`IO0`–`IO5`）+ `nRST` / `nTRST` |
 
@@ -53,7 +53,7 @@ ESP32-C6 的 ARM `SWJ_PINS` 可控制时钟、模式/数据、JTAG TDI 和目标
 
 可选调试时钟请求值（非实测保证）：
 - **JTAG / Arm JTAG / Arm SWD：** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz`（**13 档**）
-- **cJTAG / RVSWD（直连 `DATA_nOE = -1`）：** `100 kHz, 500 kHz, 1 MHz`（**3 档**）
+- **cJTAG / RVSWD（直连 `DATA_nOE = -1`）：** `100 kHz, 500 kHz, 1, 2, 4, 5, 8, 10 MHz`（**8 档**）。表中为 SPI2 事务内时钟。关闭 `PROBEX_TWOWIRE_SPI` 后仅支持前三档。
 - **WCH SDI：** `100 kHz, 500 kHz, 1–10 MHz`（**12 档**）。每个常规时隙为 12 个参考周期，开漏上升时间会限制实际可用档位。
 - **硬件 SPI2（`0x11`）：** `50 kHz – 80 MHz`（请求值为上限，选择不超限的分频档位，按整数 Hz 回报）
 

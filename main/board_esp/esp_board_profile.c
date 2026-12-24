@@ -4,6 +4,7 @@
  */
 #include "board_hal.h"
 #include "board_pins.h"
+#include "wch_clocks.h"
 #include "esp_gpio_fast.h"
 #include "esp_log.h"
 #include "p5_protocol.h"
@@ -90,7 +91,7 @@ void probex_board_init(void)
     ESP_LOGI(TAG, "Target rates: JTAG %u MHz (PARLIO), SWD %u MHz (SPI2 3-wire), cJTAG %u MHz, SDI %u MHz (RMT), RVSWD %u MHz",
              ESP_JTAG_MAX_HZ / 1000000U, ESP_SWD_MAX_HZ / 1000000U,
              ESP_CJTAG_MAX_HZ / 1000000U, ESP_WCH_SDI_MAX_HZ / 1000000U,
-             ESP_WCH_RVSWD_MAX_HZ / 1000000U);
+             WCH_RVSWD_MAX_CLOCK_HZ / 1000000U);
 }
 
 void probex_board_mark_boot_success(void) {}

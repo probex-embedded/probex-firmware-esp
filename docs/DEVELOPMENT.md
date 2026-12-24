@@ -24,8 +24,9 @@ probex-firmware-esp/
 │       ├── esp_board_profile.c     # Capabilities, GPIO/reset hooks (QSPI removed)
 │       ├── esp_jtag.c              # 4-wire RISC-V JTAG (PARLIO TX+RX DMA)
 │       ├── esp_arm.c               # Arm SWD (polling SPI2 3-wire) + Arm JTAG (PARLIO)
-│       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG (direct GPIO)
-│       ├── esp_wch.c               # WCH SDI (RMT) + RVSWD (dedicated GPIO)
+│       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG (SPI2 + PCNT)
+│       ├── esp_twowire_spi.h       # SPI2 three-wire mode for cJTAG and RVSWD
+│       ├── esp_wch.c               # WCH SDI (RMT) + RVSWD (SPI2)
 │       └── esp_spi.c               # Hardware SPI2 + GDMA x1/x2 (tunnel 0x11)
 └── tools/ble_provision.py          # Desktop BLE Wi-Fi provisioning helper
 ```
@@ -54,6 +55,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
+| `PROBEX_TWOWIRE_SPI` | `y` | Use SPI2 with PCNT for cJTAG and SPI2 for RVSWD. Disable for the GPIO paths up to 1 MHz. |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | Custom PoP (empty derives `px-xxxxxx` from MAC) |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | Release BLE memory after Wi-Fi provisioning |
 | `PROBEX_PROV_RESET_GPIO` | `9` | Active-low button held 3 s to clear Wi-Fi creds |
@@ -64,7 +66,7 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
 ## Hardware Acceleration & Status
 
 1. **Implemented (verified by cross-build, pending silicon/scope verification):**
-   - **PARLIO TX+RX DMA (up to 20 MHz):** 4-wire JTAG (RV & Arm), plus exact GPIO control sequences. cJTAG OScan1 uses direct GPIO and WCH RVSWD uses dedicated GPIO, both up to 1 MHz.
+   - **PARLIO TX+RX DMA (up to 20 MHz):** 4-wire JTAG (RV & Arm), plus exact GPIO control sequences. cJTAG OScan1 and WCH RVSWD use SPI2 at up to 10 MHz.
    - **SPI2 3-wire half-duplex polling (up to 20 MHz):** Arm SWD on native IO_MUX (`GPIO 6` / `GPIO 7`) with session-held bus lock and inline `TXDATA`/`RXDATA`.
    - **RMT TX+RX (up to 10 MHz reference):** WCH SDI open-drain on `GPIO 7`.
    - **SPI2 + GDMA `x1`/`x2` (tunnel `0x11`):** polling mode for short frames (`≤64 B`).
@@ -89,7 +91,15 @@ SDI uses RMT for all 12 reference rates. The counter runs at 8 MHz for 100 kHz, 
 
 GPIO7 is open drain. TX inversion in the GPIO matrix releases the pad when the channel starts at zero. RX checks the physical pulse count, known request header and BYPASS rise delay before publishing data. Measure TX timing separately from pad rise time. On a C6 v0.1 with only a DSLogic attached and the internal pull-up, idle-line reads were consistent through 3 MHz. At 4 MHz and above, pulses widened or merged. The usable rate depends on the pull-up, wiring, capacitance and target response.
 
-RVSWD uses IDF dedicated GPIO channels for clock, data and output enable. Each short frame has 52 slots and one stop clock. Absolute CPU cycle deadlines preserve read turnaround, narrow replies and MSB-first ordering. Run `python3 tests/test_c6_phy.py` and `python3 tests/test_c6_rvswd.py` to exercise timing and fault handling. Loopback leaves external ACKs, real targets and Wi-Fi load to be checked separately.
+### cJTAG and RVSWD acceleration
+
+With `CONFIG_PROBEX_TWOWIRE_SPI` enabled by default, each session owns SPI2 in mode 3 on direct GPIO6 and GPIO7. Routing starts after the clock idles high. The 100 kHz to 10 MHz presets describe clocks inside a transaction. Gaps can increase total frame time at the three original rates. Disable this option to compare the GPIO backends. Setup failures and timeouts never trigger a replay on another backend.
+
+Each OScan1 bit uses a two-bit SPI command for nTDI and TMS, then a one-bit MISO phase to release TMSC even for TX-only scans. [Targets may release TMSC on the rising edge](https://kb.segger.com/J-Link_cJTAG_specifics). A C6 edge test showed that the SPI input could sample the subsequent level. PCNT counts rising TCKC edges with TMSC high. Subtract the number of high bits in the two host slots from the count delta modulo 16384 to recover TDO. Escape uses GPIO with TCKC high. Zero-bit scans and activation use SPI2.
+
+Each 53-clock RVSWD short frame starts with nine request bits and three turnaround clocks. The next 38 clocks carry a three-bit command and 32-bit address field for write control, payload and parity followed by three response bits. Reads capture 36 bits, or 37 with the first discarded for early release. Narrow replies use GPIO for zero-based slots 12 and 13 to release DATA immediately at the rising edge, then SPI2 captures 36 bits. The last three clocks send 110 and DATA rises with CLK high. A read is published only after completion.
+
+Run `python3 tests/test_c6_twowire_spi.py`, `python3 tests/test_c6_rvswd.py` and `python3 tests/test_c6_phy.py` for hardware and GPIO coverage. Internal loopback tests use known replies, parity and ACK values. Real target turnaround and timing margins under Wi-Fi load still require separate checks.
 
 ### Arm SWD request and ACK
 

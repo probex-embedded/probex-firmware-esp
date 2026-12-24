@@ -39,10 +39,14 @@
 /* These are selectable clock requests, not measured wire throughput. */
 #define ESP_JTAG_MAX_HZ      20000000U
 #define ESP_SWD_MAX_HZ       20000000U
+#if CONFIG_PROBEX_TWOWIRE_SPI
+#define ESP_CJTAG_MAX_HZ     10000000U
+#define ESP_CJTAG_BM_W0      0x00000537U /* sub-MHz + 1, 2, 4, 5, 8, 10 MHz */
+#else
 #define ESP_CJTAG_MAX_HZ      1000000U
 #define ESP_CJTAG_BM_W0      0x00000003U
+#endif
 #define ESP_WCH_SDI_MAX_HZ   10000000U
-#define ESP_WCH_RVSWD_MAX_HZ  1000000U
 
 /* Word 0: bit 0 = sub-MHz; bits 1,2,3,4,5,6,8,10,12,15,20 = integer MHz rates */
 #define ESP_FREQ_BM_W0    0x0010957FU

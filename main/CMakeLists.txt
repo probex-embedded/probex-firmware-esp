@@ -20,6 +20,7 @@ idf_component_register(
         driver
         esp_driver_gpio
         esp_driver_parlio
+        esp_driver_pcnt
         esp_driver_rmt
         esp_driver_spi
         esp_event

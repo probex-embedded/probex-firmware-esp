@@ -24,8 +24,9 @@ probex-firmware-esp/
 │       ├── esp_board_profile.c     # 能力声明、GPIO/复位接口（已移除 QSPI）
 │       ├── esp_jtag.c              # 4 线 RISC-V JTAG（PARLIO TX+RX DMA）
 │       ├── esp_arm.c               # Arm SWD（SPI2 3 线轮询）+ Arm JTAG（PARLIO）
-│       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG（直连 GPIO）
-│       ├── esp_wch.c               # WCH SDI（RMT）+ RVSWD（专用 GPIO）
+│       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG（SPI2 + PCNT）
+│       ├── esp_twowire_spi.h       # cJTAG 与 RVSWD 共用的 SPI2 三线模式
+│       ├── esp_wch.c               # WCH SDI（RMT）+ RVSWD（SPI2）
 │       └── esp_spi.c               # 硬件 SPI2 + GDMA x1/x2（隧道 0x11）
 └── tools/ble_provision.py          # 桌面端 BLE Wi-Fi 配网辅助脚本
 ```
@@ -53,6 +54,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | 单帧最大 ProbeX body 字节数 |
 | `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | SPI2 在一次事务内发送 SWD 请求头并接收 ACK。关闭后分两次收发，便于对比 |
+| `PROBEX_TWOWIRE_SPI` | `y` | cJTAG 使用 SPI2 与 PCNT，RVSWD 使用 SPI2。关闭后保留原 GPIO 实现，最高 1 MHz。 |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | 自定义 PoP（留空时由 MAC 派生 `px-xxxxxx`） |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | 配网完成后释放 BLE 内存 |
 | `PROBEX_PROV_RESET_GPIO` | `9` | 长按 3 秒清除 Wi-Fi 凭证的低有效按键引脚 |
@@ -63,7 +65,7 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
 ## 硬件加速与当前状态
 
 1. **已实现（已通过交叉编译，待真机与示波器验证）：**
-   - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 使用直连 GPIO，WCH RVSWD 使用专用 GPIO，均支持至 1 MHz。
+   - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 与 WCH RVSWD 通过 SPI2 支持至 10 MHz。
    - **SPI2 3 线半双工轮询（最高 20 MHz）：** 原生 IO_MUX（`GPIO 6` / `GPIO 7`）Arm SWD，会话级持锁 + 内联 `TXDATA`/`RXDATA`。
    - **RMT TX+RX（参考频率最高 10 MHz）：** `GPIO 7` 开漏 WCH SDI。
    - **SPI2 + GDMA `x1`/`x2`（隧道 `0x11`）：** `≤64 B` 短帧自动走轮询模式。
@@ -88,7 +90,15 @@ SDI 的 12 档参考频率都使用 RMT 收发。100 kHz、500 kHz、1–10 MHz 
 
 GPIO7 使用开漏，TX 在 GPIO 矩阵中反相，使未启动时的低电平对应释放。接收器读取实际引脚，检查低脉冲数、已知请求头和 BYPASS 头的上升延迟，异常时不提交读数。用逻辑分析仪检查时，应分别观察发送时基和开漏上升延迟。C6 v0.1 只接 DSLogic、使用内部上拉时，100 kHz 至 3 MHz 空线回读稳定，4 MHz 起发现脉冲展宽或合并。实际可用速率取决于上拉、布线、电容和目标响应。
 
-RVSWD 使用 IDF 专用 GPIO 通道，独立控制时钟、数据和输出使能。短帧包含 52 个槽和 1 个停止时钟。CPU 按绝对周期数安排边沿，保留读换向、窄回复和 MSB 优先顺序。运行 `python3 tests/test_c6_phy.py` 和 `python3 tests/test_c6_rvswd.py` 检查时序与故障路径。片内回环不能验证外部 ACK、真实目标或 Wi-Fi 负载下的余量。
+### cJTAG 和 RVSWD 硬件加速
+
+默认启用 `CONFIG_PROBEX_TWOWIRE_SPI`。两个协议分时独占 SPI2，使用模式 3 和直连的 GPIO6、GPIO7。等 SPI2 时钟稳定在高电平后再接通引脚。速率表表示单笔事务内的时钟。档位从 100 kHz 到 10 MHz，事务间有空隙。原有三个低速档的整帧时间可能增加。关闭此选项可对比 GPIO 实现。启动失败或超时不会在另一条路径重放已经发出的传输。
+
+cJTAG 每个 OScan1 逻辑位用一笔事务。命令送出 nTDI 和 TMS，MISO 阶段释放 TMSC，发送型扫描也保留第三拍。[目标可在上升沿释放 TMSC](https://kb.segger.com/J-Link_cJTAG_specifics)。C6 片内边沿测试发现 SPI 输入可能采到变化后的电平，因此使用 PCNT 在 TCKC 上升沿对 TMSC 为高的拍数计数。相邻读数之差按 16384 取模，减去两个已知输出位中的高电平个数，得到 TDO。Escape 保持 TCKC 高，用 GPIO 翻转 TMSC。零位扫描和激活包使用 SPI2。
+
+RVSWD 短帧的 53 拍分为三段。第一段为 9 拍请求和 3 拍换向。第二段共 38 拍，写入时用 3 位命令和 32 位地址字段发送控制位、数据和奇偶位，再收 3 位。普通读取收 36 位，提前释放时收 37 位并丢掉首位。窄回复的第 12、13 槽（从零计）使用 GPIO，使主机能在上升沿立即释放数据，随后由 SPI2 采回 36 位。最后三拍为 110，时钟保持高时数据回到高电平。完整传输前不会发布读数。
+
+运行 `python3 tests/test_c6_twowire_spi.py`、`python3 tests/test_c6_rvswd.py` 和 `python3 tests/test_c6_phy.py` 检查硬件及 GPIO 路径。片内回环覆盖了已知回包、奇偶校验和 ACK。真实目标的双向通信和 Wi-Fi 负载下的余量仍需单独验证。
 
 ### Arm SWD 请求与 ACK
 

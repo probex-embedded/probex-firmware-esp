@@ -36,8 +36,8 @@ features from a board name:
 | `0x01` | RISC-V Debug | SBA, abstract register/memory access, progbuf, triggers |
 | `0x02` | Raw JTAG | 4-wire IEEE 1149.1 scans (up to **20 MHz**, PARLIO TX+RX DMA) |
 | `0x03` | Arm CoreSight | SWD (SPI2 3-wire) and JTAG-DP (PARLIO), up to **20 MHz** |
-| `0x04` | WCH Direct | SDI (up to **10 MHz**, RMT 80 MHz) and RVSWD (up to **1 MHz**, direct GPIO) |
-| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1 (up to **1 MHz** direct GPIO) |
+| `0x04` | WCH Direct | SDI (up to **10 MHz**, RMT 80 MHz) and RVSWD (up to **10 MHz**, SPI2) |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1 (TCKC up to **10 MHz**, SPI2 + PCNT) |
 | `0x11` | Hardware SPI2 | `x1`/`x2` GDMA transfers on native FSPI IO_MUX (QSPI removed) |
 | `0x80` | Private GPIO/Reset | 6 logical GPIOs (`IO0`–`IO5`) + `nRST` / `nTRST` |
 
@@ -59,7 +59,7 @@ On ESP32-C6, ARM `SWJ_PINS` can drive the clock, mode/data, JTAG TDI and target 
 
 Supported debug clock steps:
 - **JTAG / Arm JTAG / Arm SWD:** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz` (**13 steps**)
-- **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1 MHz` (**3 steps**)
+- **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1, 2, 4, 5, 8, 10 MHz` (**8 steps**). These are clocks within an SPI2 transaction. With `PROBEX_TWOWIRE_SPI` off, only the first three rates are available.
 - **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**). A regular slot spans 12 reference periods. Open-drain rise time limits the usable rate.
 - **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (upper bound, rounded down to an available divider rate and reported in integer Hz)
 
