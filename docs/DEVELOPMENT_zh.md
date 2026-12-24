@@ -52,6 +52,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_TCP_PORT` | `7799` | TCP 监听端口 |
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | 单帧最大 ProbeX body 字节数 |
 | `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
+| `PROBEX_SWD_SPI_FAST` | `y` | 直接读写 SPI2 FIFO。关闭后使用 ESP-IDF 轮询事务。 |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | SPI2 在一次事务内发送 SWD 请求头并接收 ACK。关闭后分两次收发，便于对比 |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | 自定义 PoP（留空时由 MAC 派生 `px-xxxxxx`） |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | 配网完成后释放 BLE 内存 |
@@ -64,7 +65,7 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
 
 1. **已实现（已通过交叉编译，待真机与示波器验证）：**
    - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 与 WCH RVSWD 采用直连 GPIO（最高请求频率 1 MHz）。
-   - **SPI2 3 线半双工轮询（最高 20 MHz）：** 原生 IO_MUX（`GPIO 6` / `GPIO 7`）Arm SWD，会话级持锁 + 内联 `TXDATA`/`RXDATA`。
+   - **SPI2 3 线半双工轮询（最高 20 MHz）：** 原生 IO_MUX（`GPIO 6` / `GPIO 7`）Arm SWD，会话期间持有总线锁并直接访问 FIFO。
    - **RMT TX+RX 80 MHz / 12.5 ns（最高 10 MHz）：** `GPIO 7` 开漏 WCH SDI。
    - **SPI2 + GDMA `x1`/`x2`（隧道 `0x11`）：** `≤64 B` 短帧自动走轮询模式。
    - **热路径优化：** 配网结束后关闭 Wi-Fi 省电（`WIFI_PS_NONE`）、直连 FreeRTOS 任务通知唤醒（`xTaskNotifyGive`）、`w1ts`/`w1tc` Bank-0 寄存器操作。
@@ -79,6 +80,8 @@ C6 的 PARLIO TX 使用 TDI/TMS/TCK 三个数据位，按每个 TCK 两个样本
 SPI2 三线模式下，探针用 [SPI 命令阶段](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases)按低位在先发送 8 位请求头。若有 1 拍前导空闲，则命令为 9 位。随后立即释放 SWDIO，读请求收 4 拍（换向 + 3 位 ACK），写请求再收 1 拍换向。中间不插入 dummy 时钟。固件判定 ACK 和 ORUNDETECT 后才决定数据阶段。SPI 事务失败时直接报错，避免重发已上总线的请求。
 
 SWD 报文和原始序列的 13 个档位均优先使用 SPI2。80 MHz 时钟源按请求值向上取整分频，实际档位见[协议说明](PROTOCOL_zh.md)。静态 `SWJ_PINS` 单独申请 GPIO。若 SPI2 初始化失败，1 MHz 及以下保留 GPIO 回退，速度可能降低。
+
+默认启用 `CONFIG_PROBEX_SWD_SPI_FAST`。ESP-IDF 负责申请 SPI2、配置时钟和引脚，SWD 在独占总线期间直接操作 FIFO。每个阶段等待 UPDATE 和 USR 完成，超时 10 ms 后禁止继续发起事务，直到重新申请总线。发送位数除以 8 余 1 时仍通过驱动发送首位命令和后续数据。读写逐笔判断 ACK，写操作不会提前提交数据阶段。可以分别关闭快速路径和请求合并来做对照。
 
 C6 SPI2 接收的前三位是 ACK，读请求的第四位已经是 D0。报文适配层保存 D0，与下一段采样拼接后再校验奇偶位。GPIO 路径保留换向位，原始 SWJ 读取保留实际采样。申请引脚时，探针读取释放后的 SWCLK 电平，低电平选模式 0，高电平选模式 3，避免在独立命令之间多出上升沿。
 

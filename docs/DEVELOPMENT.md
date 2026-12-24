@@ -53,6 +53,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_TCP_PORT` | `7799` | TCP listener port |
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
+| `PROBEX_SWD_SPI_FAST` | `y` | Use the SPI2 FIFO directly. Disable to run ESP-IDF polling transactions. |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | Custom PoP (empty derives `px-xxxxxx` from MAC) |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | Release BLE memory after Wi-Fi provisioning |
@@ -65,7 +66,7 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
 
 1. **Implemented (verified by cross-build, pending silicon/scope verification):**
    - **PARLIO TX+RX DMA (up to 20 MHz):** 4-wire JTAG (RV & Arm), plus exact GPIO control sequences. cJTAG OScan1 and WCH RVSWD use direct GPIO (1 MHz requested maximum); no unsupported one-way-buffer acceleration.
-   - **SPI2 3-wire half-duplex polling (up to 20 MHz):** Arm SWD on native IO_MUX (`GPIO 6` / `GPIO 7`) with session-held bus lock and inline `TXDATA`/`RXDATA`.
+   - **SPI2 3-wire half-duplex polling (up to 20 MHz):** Arm SWD on native IO_MUX (`GPIO 6` / `GPIO 7`) with a session-held bus lock and direct FIFO access.
    - **RMT TX+RX at 80 MHz / 12.5 ns tick (up to 10 MHz):** WCH SDI open-drain on `GPIO 7`.
    - **SPI2 + GDMA `x1`/`x2` (tunnel `0x11`):** polling mode for short frames (`≤64 B`).
    - **Hot-path tuning:** `WIFI_PS_NONE` after BLE provisioning ends, direct FreeRTOS task notification wake (`xTaskNotifyGive`), `w1ts`/`w1tc` bank-0 GPIO helpers.
@@ -80,6 +81,8 @@ C6 PARLIO TX encodes TDI/TMS/TCK on three data lanes (two TX samples per TCK). R
 In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI command phase](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases). One optional leading idle clock extends the command to 9 bits. The probe releases SWDIO and samples four clocks for reads (turnaround and three ACK bits) or five for writes (one more turnaround). There are no dummy clocks. Firmware checks ACK and ORUNDETECT before deciding whether to transfer data. A failed SPI transaction ends the exchange without replaying the request.
 
 SWD packets and raw sequences use SPI2 at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+
+With `CONFIG_PROBEX_SWD_SPI_FAST` enabled, ESP-IDF acquires SPI2 and sets up the clock and pins. SWD accesses the FIFO while it owns the bus. Each phase waits for UPDATE and USR to finish. A 10 ms timeout blocks subsequent transfers until reacquisition. TX lengths with a one-bit remainder modulo eight still use the driver's one-bit command followed by data. The packet engine checks each ACK before starting the write data phase. The FIFO path and request combining can be disabled independently.
 
 On C6 SPI2 the first three received bits are ACK. On reads the fourth bit is D0. The packet adapter saves D0 and joins it to the following samples before checking parity. GPIO retains its turnaround bit and raw SWJ reads return the original samples. At acquisition the probe samples released SWCLK and chooses mode 0 for idle low or mode 3 for idle high. Matching the idle level avoids an extra rising edge between independent commands.
 
