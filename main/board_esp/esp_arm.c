@@ -403,6 +403,17 @@ IRAM_ATTR bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data
 {
     if (s_link != ESP_ARM_SWD) return false;
 #if CONFIG_PROBEX_SWD_DEDIC_READ
+#if CONFIG_PROBEX_SWD_DEDIC_WRITE
+    /* TAR is already set. Once a DRW is issued, never retry it on SPI2.
+     * The DAP layer drains posted writes and checks sticky status. */
+    if (write_data && !read_data && words > 1U && s_spi_swd_active &&
+        !s_swd_spi_fault && swd_dedic_begin()) {
+        const bool ok = swd_dedic_write_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                              write_data, words, s_dedic.output_bit);
+        swd_dedic_end();
+        return ok;
+    }
+#endif
     /* Let SPI2 prime the posted read. Never replay a DRW after a wire error. */
     if (!write_data && read_data && words > 1U && s_spi_swd_active &&
         !s_swd_spi_fault && swd_dedic_begin()) {

@@ -69,8 +69,17 @@ menu "ProbeX ESP Configuration"
         help
             Experimental ESP32-C6 fast path for native GPIO6/7. Mask local
             interrupts for up to four DRW reads at a time. Keep SPI2 for
-            setup, posted-read drain, writes and unsupported configurations.
+            setup, posted-read drain and unsupported configurations.
             Disable to use SPI2 throughout the session.
+
+    config PROBEX_SWD_DEDIC_WRITE
+        bool "Use dedicated GPIO assembly for 20 MHz SWD write bursts"
+        depends on PROBEX_SWD_DEDIC_READ
+        default y
+        help
+            Use the same four-word interrupt guard for multiword DRW writes.
+            Keep SPI2 for single words, write completion and sticky status.
+            Disable for SPI2 writes without disabling dedicated reads.
 
     config PROBEX_TWOWIRE_SPI
         bool "Use SPI2 for cJTAG OScan1 and WCH RVSWD"

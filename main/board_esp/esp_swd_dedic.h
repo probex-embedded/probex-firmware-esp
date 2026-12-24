@@ -13,11 +13,13 @@
 /* The assembly loop stores only ACK- and parity-checked posted words. */
 bool swd_dedic_read_burst(uint32_t clk, uint32_t data, uint32_t input,
                           uint8_t *destination, unsigned words);
+bool swd_dedic_write_burst(uint32_t clk, uint32_t data, uint32_t input,
+                           const uint8_t *source, unsigned words, uint32_t output_bit);
 bool esp_swd_dedic_active(void);
 
 static struct {
     dedic_gpio_bundle_handle_t bundle;
-    uint32_t clk, data, input;
+    uint32_t clk, data, input, output_bit;
     bool eligible, idle_high;
 } s_dedic;
 
@@ -66,6 +68,7 @@ static bool swd_dedic_allocate(void)
             s_dedic.clk = 1U << out;
             s_dedic.data = 2U << out;
             s_dedic.input = in + 1U;
+            s_dedic.output_bit = out + 1U;
             s_dedic.bundle = bundle;
             swd_dedic_idle();
             ready = true;
