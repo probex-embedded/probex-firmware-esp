@@ -464,6 +464,18 @@ static bool submit_pending_frame(void)
  * headers wait before the parser consumes any part of the next command. */
 static bool same_wire_request(const uint8_t *data, size_t available)
 {
+    /* A wrapped MEM_WRITE can leave a complete header in the parser.
+     * The next span starts with payload, so classify it by the saved header.
+     * Keep the TX drain barrier for partial headers and changes of operation. */
+    if (s_parser.header_used == PROBER_FRAME_HEADER_SIZE &&
+        s_submitted_stream_tunnel == PROBER_TUNNEL_ARM &&
+        s_submitted_opcode == ARM_OP_MEM_WRITE &&
+        s_parser.frame_bytes[0] == PROBER_TUNNEL_ARM &&
+        s_parser.frame_bytes[1] == PROBER_FRAME_REQUEST &&
+        probex_load_le16(s_parser.frame_bytes + 2U) != 0U &&
+        s_parser.frame_bytes[6] == ARM_OP_MEM_WRITE &&
+        s_parser.frame_bytes[7] == 0U)
+        return true;
     if (s_parser.header_used || available < PROBER_FRAME_HEADER_SIZE ||
         data[0] != s_submitted_stream_tunnel)
         return false;

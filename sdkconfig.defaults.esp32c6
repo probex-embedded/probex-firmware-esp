@@ -8,9 +8,11 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # Release BLE heap after Wi-Fi provisioning to maximize SRAM & avoid coex jitter
 CONFIG_PROBEX_FREE_BLE_AFTER_PROV=y
 
-# Slightly tighter TCP buffers to leave comfortable Wi-Fi/lwIP/BLE heap headroom
+# Fit four full 4092-byte bodies plus their 8-byte headers in the RX window.
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=12288
-CONFIG_LWIP_TCP_WND_DEFAULT=12288
+CONFIG_LWIP_TCP_WND_DEFAULT=16400
+CONFIG_LWIP_IRAM_OPTIMIZATION=y
+CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=y
 CONFIG_PROBEX_MAX_WIRE_PAYLOAD=4092
 
 # ESP32-C6-DevKitC-1 defaults

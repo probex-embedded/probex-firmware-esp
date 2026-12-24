@@ -124,6 +124,8 @@ SWD 报文和原始序列的 13 个档位均优先使用 SPI2。80 MHz 时钟源
 
 ESP-IDF 启动时将 SWD MEM-AP 批量读写循环、报文处理和 SPI2 收发函数加载到 IRAM。会话初始化和网络处理仍依赖 Flash。按默认配置编译 C6 固件后，可在 ESP-IDF 环境运行 `python3 tests/check_swd_iram.py build-c6/probex_esp.elf --dedicated --write` 核对链接段。
 
+C6 默认启用 lwIP 的两项 IRAM 优化，TCP 接收窗口为 16,400 字节，可容纳四个最大请求帧（每帧 8 字节头和 4,092 字节正文）。连续 Arm MEM_WRITE 的正文跨接收缓冲区边界时，解析器按已保存的完整请求头识别后续片段，避免等待上一个响应的 TCP 确认。请求头不完整或操作发生变化时仍保留原有检查。复用旧的 sdkconfig 时，请核对 `CONFIG_LWIP_TCP_WND_DEFAULT`、`CONFIG_LWIP_IRAM_OPTIMIZATION` 和 `CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION`。
+
 默认启用 `CONFIG_PROBEX_SWD_SPI_FAST`。ESP-IDF 负责申请 SPI2、配置时钟和引脚，SWD 在独占总线期间直接操作 FIFO。每个阶段等待 UPDATE 和 USR 完成，超时 10 ms 后禁止继续发起事务，直到重新申请总线。发送位数除以 8 余 1 时仍通过驱动发送首位命令和后续数据。读写逐笔判断 ACK，写操作不会提前提交数据阶段。可以分别关闭快速路径和请求合并来做对照。
 
 C6 SPI2 接收的前三位是 ACK，读请求的第四位已经是 D0。报文适配层保存 D0，与下一段采样拼接后再校验奇偶位。GPIO 路径保留换向位，原始 SWJ 读取保留实际采样。申请引脚时，探针读取释放后的 SWCLK 电平，低电平选模式 0，高电平选模式 3，避免在独立命令之间多出上升沿。
