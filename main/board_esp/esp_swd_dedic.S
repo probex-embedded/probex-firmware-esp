@@ -10,22 +10,23 @@
     .equ SWD_OUT, 0x805
     .equ MIE_BIT, 8
 
-    .section .iram1.swd_dedic_read_burst,"ax",@progbits
     .option push
     .option norvc
-    .balign 4
-    .global swd_dedic_read_burst
-    .type swd_dedic_read_burst, @function
 
-    .macro drive_bit bit
+    .macro drive_bit bit, fold=0
     csrc SWD_OUT, s0
     .if \bit
     csrs SWD_OUT, s1
     .else
     csrc SWD_OUT, s1
     .endif
+    .if \fold
+    srli t1, a1, \fold
+    xor  a1, a1, t1
+    .else
     nop
     nop
+    .endif
     csrs SWD_OUT, s0
     nop
     nop
@@ -46,7 +47,7 @@
     /* Compare ACK to 001 (LSB first) in the original GPIO bit position.
      * Keep the raw samples for WAIT/FAULT decoding off the success path.
      * t4 masks SWDIO; the other dedicated inputs can change independently. */
-    .macro read_ack
+    .macro read_ack failure
     csrc SWD_OUT, s0
     li   t0, 0
     li   t1, 0
@@ -75,7 +76,7 @@
     nop
     or   t2, t2, a5
     and  t2, t2, t4
-    bnez t2, .Lbad_ack
+    bnez t2, \failure
     .endm
 
     /* Fold the previous sample into bit 31. Interleave independent shifts
@@ -92,12 +93,41 @@
     xor  t3, t3, t0
     .endm
 
+    /* t1/t2 are disjoint set/clear masks for SWDIO only. Never clear
+     * a high bit before sending another one. Prepare the next pair in
+     * the high half-cycle, including the parity bit after D31. */
+    .macro write_bit last=0
+    csrc SWD_OUT, s0
+    csrc SWD_OUT, t2
+    csrs SWD_OUT, t1
+    .if \last
+    mv   a0, a1
+    .else
+    srli a0, a0, 1
+    .endif
+    csrs SWD_OUT, s0
+    sll  t1, a0, s7
+    and  t1, t1, s1
+    xor  t2, t1, s1
+    .endm
+
+    .macro burst name, write
+    .section .iram1.\name,"ax",@progbits
+    .balign 4
+    .global \name
+    .type \name, @function
     /* RV32 ABI. Preserve the burst state across the group guard in C.
      * s0/s1 are channel masks, s2 is the input channel number.
-     * s3 is the byte destination, s4 the remaining word count.
+     * s3 is the byte buffer, s4 the remaining word count.
      * s5 holds only the previous MIE bit; s6 counts words in this group. */
-swd_dedic_read_burst:
+\name:
+    .if \write
+    addi sp, sp, -48
+    sw s7, 32(sp)
+    mv s7, a5                 /* Output bit may differ from input bit. */
+    .else
     addi sp, sp, -32
+    .endif
     sw ra, 28(sp)
     sw s0, 24(sp)
     sw s1, 20(sp)
@@ -111,19 +141,48 @@ swd_dedic_read_burst:
     mv s2, a2
     mv s3, a3
     mv s4, a4
-    beqz s4, .Lsuccess
+    beqz s4, .Lsuccess\@
 
-.Lgroup:
+.Lgroup\@:
     li s6, 4
-    bgeu s4, s6, .Llock
+    bgeu s4, s6, .Llock\@
     mv s6, s4
-.Llock:
+.Llock\@:
     csrrci s5, mstatus, MIE_BIT
     andi s5, s5, MIE_BIT
     call esp_swd_dedic_active
-    beqz a0, .Lfail
+    beqz a0, .Lfail\@
 
-.Lword:
+.Lword\@:
+    .if \write
+    andi t0, s3, 3
+    bnez t0, .Lunaligned\@
+    lw a0, 0(s3)
+    j .Lloaded\@
+.Lunaligned\@:
+    lbu a0, 0(s3)
+    lbu t0, 1(s3)
+    lbu t1, 2(s3)
+    lbu t2, 3(s3)
+    slli t0, t0, 8
+    slli t1, t1, 16
+    slli t2, t2, 24
+    or a0, a0, t0
+    or t1, t1, t2
+    or a0, a0, t1
+.Lloaded\@:
+    /* AP DRW write 0xbb LSB first. Fold parity into a1 bit 0
+     * in the otherwise unused slots of the first five header bits. */
+    mv a1, a0
+    drive_bit 1, 16
+    drive_bit 1, 8
+    drive_bit 0, 4
+    drive_bit 1, 2
+    drive_bit 1, 1
+    clock_only
+    drive_bit 0
+    drive_bit 1
+    .else
     /* AP read, A[3:2] = 3, even parity, stop, park: 0x9f LSB first. */
     drive_bit 1
     .rept 4
@@ -132,6 +191,7 @@ swd_dedic_read_burst:
     drive_bit 0
     clock_only
     drive_bit 1
+    .endif
     csrc SWD_OE, s1
     /* Turnaround with SWDIO released. */
     csrc SWD_OUT, s0
@@ -142,7 +202,31 @@ swd_dedic_read_burst:
     nop
     nop
     nop
-    read_ack
+    read_ack .Lbad_ack\@
+    .if \write
+    /* ACK OK only. Leave SWDIO released for the second turnaround. */
+    csrc SWD_OUT, s0
+    sll  t1, a0, s7
+    and  t1, t1, s1
+    xor  t2, t1, s1
+    csrs SWD_OUT, s0
+    csrs SWD_OUT, t1          /* Preload D0 before enabling the driver. */
+    nop
+    csrs SWD_OE, s1
+    .rept 31
+    write_bit
+    .endr
+    write_bit 1
+    /* Parity, then drive low for both idle clocks. */
+    csrc SWD_OUT, s0
+    csrc SWD_OUT, t2
+    csrs SWD_OUT, t1
+    nop
+    csrs SWD_OUT, s0
+    nop
+    nop
+    nop
+    .else
     .rept 32
     sample_bit
     .endr
@@ -155,24 +239,31 @@ swd_dedic_read_burst:
     andi t1, t1, 1
     csrs SWD_OUT, s0
     andi t4, s3, 3
-    bne  t1, t3, .Lerror_idle
+    bne  t1, t3, .Lerror_idle\@
     csrs SWD_OE, s1
-    /* Count the validated word while clocking the two low idle bits. */
+    .endif
+    /* Count the completed word while clocking two low idle bits. */
     csrc SWD_OUT, s0
+    .if \write
+    csrc SWD_OUT, s1
+    .endif
     addi s4, s4, -1
     addi s6, s6, -1
+    .if !\write
     nop
+    .endif
     csrs SWD_OUT, s0
     nop
     nop
     nop
     clock_only
 
+    .if !\write
     /* The protocol payload may be unaligned. Never issue a misaligned sw. */
-    bnez t4, .Lbytes
+    bnez t4, .Lbytes\@
     sw t0, 0(s3)
-    j .Lstored
-.Lbytes:
+    j .Lstored\@
+.Lbytes\@:
     sb t0, 0(s3)
     srli t0, t0, 8
     sb t0, 1(s3)
@@ -180,46 +271,47 @@ swd_dedic_read_burst:
     sb t0, 2(s3)
     srli t0, t0, 8
     sb t0, 3(s3)
-.Lstored:
+.Lstored\@:
+    .endif
     addi s3, s3, 4
-    bnez s6, .Lword
+    bnez s6, .Lword\@
     /* SWCLK high, SWDIO driven low. Restore only MIE and leave a
      * scheduling point before masking for the next group. */
     csrs mstatus, s5
-    bnez s4, .Lgroup
-.Lsuccess:
+    bnez s4, .Lgroup\@
+.Lsuccess\@:
     li a0, 1
-    j .Lreturn
+    j .Lreturn\@
 
-.Lbad_ack:
+.Lbad_ack\@:
     /* WAIT (010) and FAULT (100) both have bit 0 clear and bits 1/2
      * different. Other responses must leave the host driver released. */
     and  t5, t5, t4
-    bnez t5, .Lunknown
+    bnez t5, .Lunknown\@
     xor  t2, t6, a5
     and  t2, t2, t4
-    bnez t2, .Lwait_fault
-.Lunknown:
+    bnez t2, .Lwait_fault\@
+.Lunknown\@:
     /* Unknown ACK: do not drive during a possible target data phase. */
     li t4, 34
-.Lrelease:
+.Lrelease\@:
     clock_only
     addi t4, t4, -1
-    bnez t4, .Lrelease
-    j .Lfail
-.Lwait_fault:
+    bnez t4, .Lrelease\@
+    j .Lfail\@
+.Lwait_fault\@:
     /* Native DRW uses the same non-ORUN request as the SPI2 path. */
     clock_only
-.Lerror_idle:
+.Lerror_idle\@:
     csrc SWD_OUT, s1
     csrs SWD_OE, s1
     .rept 8
     clock_only
     .endr
-.Lfail:
+.Lfail\@:
     csrs mstatus, s5
     li a0, 0
-.Lreturn:
+.Lreturn\@:
     lw s6, 0(sp)
     lw s5, 4(sp)
     lw s4, 8(sp)
@@ -228,8 +320,19 @@ swd_dedic_read_burst:
     lw s1, 20(sp)
     lw s0, 24(sp)
     lw ra, 28(sp)
+    .if \write
+    lw s7, 32(sp)
+    addi sp, sp, 48
+    .else
     addi sp, sp, 32
+    .endif
     ret
-    .size swd_dedic_read_burst, .-swd_dedic_read_burst
+    .size \name, .-\name
+    .endm
+
+    burst swd_dedic_read_burst, 0
+#if CONFIG_PROBEX_SWD_DEDIC_WRITE
+    burst swd_dedic_write_burst, 1
+#endif
     .option pop
 #endif
