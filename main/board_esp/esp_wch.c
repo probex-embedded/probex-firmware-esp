@@ -458,7 +458,7 @@ static inline bool rvswd_narrow_handoff(void)
     tw_route(ESP_PIN_TCK, FSPICLK_OUT_IDX, false);
     esp_fast_gpio_output(ESP_PIN_TMS, false);
     probex_pal_irq_unlock(irq);
-    return synced || tw_updated(s_rv_spi.timeout_cycles) || tw_fault(&s_rv_spi);
+    return synced || tw_updated(&s_rv_spi) || tw_fault(&s_rv_spi);
 }
 
 static bool rvswd_wake_spi(unsigned clocks)
@@ -483,7 +483,7 @@ static bool rvswd_wake_spi(unsigned clocks)
     return true;
 }
 
-static bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch_rvswd_capture_t *result)
+static IRAM_ATTR bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch_rvswd_capture_t *result)
 {
     unsigned header = 0;
     for (unsigned i = 0; i < 9U; ++i) header = (header << 1) | symbols[i];
@@ -625,7 +625,7 @@ static IRAM_ATTR probex_status_t rvswd_frame_gpio(const uint8_t *symbols,
 
 #endif
 
-probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bool stop,
+IRAM_ATTR probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bool stop,
                                      const uint32_t *write_payload, wch_rvswd_capture_t *capture)
 {
     if (symbols) {
@@ -639,9 +639,11 @@ probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bo
     wch_rvswd_capture_t staged;
     tw_data_enable(true);
     esp_delay_cycles(4U * s_rvswd_half);
+    if (symbols) tw_guard_begin(&s_rv_spi);
     const bool ok = symbols ? rvswd_frame_spi(symbols, write_payload, &staged) : rvswd_wake_spi(clocks);
     if (ok) esp_delay_cycles(s_rvswd_half);
     tw_data_enable(false);
+    tw_guard_end(&s_rv_spi);
     if (!ok) {
         const bool fault = s_rv_spi.faulted;
         wch_stop(WCH_RVSWD);

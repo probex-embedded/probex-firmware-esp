@@ -22,6 +22,10 @@ typedef struct {
     spi_device_handle_t device;
     const atomic_bool *reset;
     uint32_t timeout_cycles;
+    uint32_t guard_cycles;
+    uint32_t guard_start;
+    UBaseType_t irq_level;
+    bool guarded;
     bool faulted;
 } esp_twowire_spi_t;
 
@@ -45,13 +49,39 @@ static inline void tw_data_enable(bool enable)
     tw_route(ESP_PIN_TMS, FSPID_OUT_IDX, !enable);
 }
 
-static inline bool tw_updated(uint32_t timeout)
+/* SPI2 is exclusively owned. Defer the OS tick across one short frame,
+ * keeping interrupts above the FreeRTOS mask serviceable. Never extend
+ * the mask through the normal 10 ms hardware timeout on a stuck engine. */
+static inline void tw_guard_begin(esp_twowire_spi_t *bus)
+{
+    if (!bus->guard_cycles) return;
+    bus->irq_level = portSET_INTERRUPT_MASK_FROM_ISR();
+    bus->guard_start = esp_cpu_get_cycle_count();
+    bus->guarded = true;
+}
+
+static inline void IRAM_ATTR tw_guard_end(esp_twowire_spi_t *bus)
+{
+    if (!bus->guarded) return;
+    bus->guarded = false;
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(bus->irq_level);
+}
+
+static inline bool tw_timed_out(esp_twowire_spi_t *bus, uint32_t start)
+{
+    const uint32_t now = esp_cpu_get_cycle_count();
+    if (__builtin_expect(bus->guarded && now - bus->guard_start >= bus->guard_cycles, 0))
+        tw_guard_end(bus);
+    return now - start >= bus->timeout_cycles;
+}
+
+static inline bool tw_updated(esp_twowire_spi_t *bus)
 {
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     if (__builtin_expect(!hw->cmd.update, 1)) return true;
     const uint32_t start = esp_cpu_get_cycle_count();
     while (hw->cmd.update) {
-        if (esp_cpu_get_cycle_count() - start >= timeout) return false;
+        if (tw_timed_out(bus, start)) return false;
     }
     return true;
 }
@@ -98,8 +128,10 @@ static inline bool tw_open(esp_twowire_spi_t *bus, uint32_t hz, bool idle_high)
         goto free_bus;
     }
     /* One 512-bit FIFO at 100 kHz needs 5.12 ms. Allow 10 ms. */
+    const uint32_t cpu_hz = probex_pal_cycles_hz();
     *bus = (esp_twowire_spi_t){
-        .device = dev, .reset = probex_tcp_reset_flag(), .timeout_cycles = probex_pal_cycles_hz() / 100U,
+        .device = dev, .reset = probex_tcp_reset_flag(), .timeout_cycles = cpu_hz / 100U,
+        .guard_cycles = hz >= 8000000U ? cpu_hz / 10000U : 0U, /* 100 us */
     };
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     spi_ll_set_data_pin_idle_level(hw, idle_high);
@@ -108,7 +140,7 @@ static inline bool tw_open(esp_twowire_spi_t *bus, uint32_t hz, bool idle_high)
     spi_ll_set_addr_bitlen(hw, 32);
     hw->user.usr_addr = 0;
     tw_apply();
-    if (!tw_updated(bus->timeout_cycles) ||
+    if (!tw_updated(bus) ||
         probex_transport_protocol_reset_pending()) {
         tw_close(bus);
         return false;
@@ -140,7 +172,7 @@ static inline bool tw_fault(esp_twowire_spi_t *bus)
 static inline bool tw_sync(esp_twowire_spi_t *bus)
 {
     tw_apply();
-    return tw_updated(bus->timeout_cycles) || tw_fault(bus);
+    return tw_updated(bus) || tw_fault(bus);
 }
 
 static inline bool IRAM_ATTR tw_trigger(esp_twowire_spi_t *bus, bool reconnect)
@@ -165,7 +197,7 @@ static inline bool IRAM_ATTR tw_wait(esp_twowire_spi_t *bus)
      * Each volatile read is a new sample. The deadline bounds all groups. */
     while (hw->cmd.usr) {
         if (!hw->cmd.usr || !hw->cmd.usr) break;
-        if (esp_cpu_get_cycle_count() - start >= bus->timeout_cycles) return tw_fault(bus);
+        if (tw_timed_out(bus, start)) return tw_fault(bus);
     }
     return true;
 }

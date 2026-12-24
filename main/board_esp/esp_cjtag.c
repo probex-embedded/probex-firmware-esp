@@ -307,6 +307,8 @@ static IRAM_ATTR bool cjtag_scan(const uint8_t *cycles, const uint8_t *tdi,
     if (tdo && !cjtag_counter_read(counter, &previous)) return false;
     unsigned pair = cjtag_pair(cycles, tdi, 0, exit_on_last && count == 1U);
     tw_configure(pair, 2, NULL, 1);
+    /* Keep long scans and the IDF PCNT fallback interruptible. */
+    if (count > 1U && count <= 64U && (!tdo || counter >= 0)) tw_guard_begin(&s_cj_spi);
     tw_data_enable(true);
     if (!tw_launch(&s_cj_spi)) goto fail;
     unsigned sample = 0;
@@ -336,6 +338,7 @@ static IRAM_ATTR bool cjtag_scan(const uint8_t *cycles, const uint8_t *tdi,
         if (sample) tdo[i >> 3] |= (uint8_t)(1U << (i & 7U));
     }
     tw_data_enable(false);
+    tw_guard_end(&s_cj_spi);
 #else
     for (size_t i = 0; i < count; ++i) {
         if ((i & 31U) == 0U && probex_transport_protocol_reset_pending()) return false;
@@ -349,6 +352,7 @@ static IRAM_ATTR bool cjtag_scan(const uint8_t *cycles, const uint8_t *tdi,
 fail:
     tw_data_enable(false);
     s_cj_spi.faulted = true;
+    tw_guard_end(&s_cj_spi);
     return false;
 #endif
 }
