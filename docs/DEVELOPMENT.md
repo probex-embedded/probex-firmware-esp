@@ -73,7 +73,15 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
    - Scope-verify edge alignment, 20 MHz signal integrity, and real-target attach across all transports.
    - Qualify SBA read bursts on hardware. Dedicated `rtt_read` and `periodic_batch` callbacks remain unbound.
 
-C6 PARLIO TX encodes TDI/TMS/TCK on three data lanes (two TX samples per TCK). RX uses actual TCK; exact GPIO control and tail sequences may be slower than the requested wire clock. The 64-bit protocol timestamp scales monotonic microseconds by nominal CPU frequency (1 µs resolution); GPIO timing still uses the native 32-bit cycle counter. CLI BLE provisioning requires the activated ESP-IDF environment and the test-specific Python dependencies (`install.sh --enable-test-specific`, then source export.sh again).
+The 64-bit protocol timestamp scales monotonic microseconds by nominal CPU frequency (1 µs resolution); GPIO timing still uses the native 32-bit cycle counter. CLI BLE provisioning requires the activated ESP-IDF environment and the test-specific Python dependencies (`install.sh --enable-test-specific`, then source export.sh again).
+
+### Four-wire JTAG clock
+
+PARLIO TX lanes 0, 1 and 2 drive TDI, TMS and TCK. With two samples per TCK the 240 MHz source uses divisors 1200 and 240 at 100 and 500 kHz. Single clocks use GPIO. If PARLIO initialization fails, rates up to 1 MHz can fall back to slower GPIO operation.
+
+On C6 v0.1 with ESP-IDF 6.1.1 and external TCK, RX_CLK_EDGE_SEL 0 (the SDK's `PARLIO_SAMPLE_EDGE_NEG`) captured the rising edge. Recheck after SDK updates by presenting complementary bits on opposite half cycles and comparing reception against the rising-edge pattern. For a partial byte, wait for TX to finish with TCK low and toggle only the RX clock input inversion bit. Keep the source connected and the output pad low.
+
+DSLogic captures at 1 GS/s covered all 13 rates, 7-clock reset, raw 17/31/46-clock vectors, 40-clock Arm scans and 2/4/8-frame DMI bursts. On-chip loopback checked receive bit order. External TDO, target ACKs and RAM throughput still need target testing.
 
 ### Arm SWD request and ACK
 

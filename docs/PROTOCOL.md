@@ -43,9 +43,11 @@ features from a board name:
 
 On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO. Tunnel `0x11` still uses GDMA. SWD uses an 80 MHz source and a divider that keeps the nominal SWCLK at or below the request. Requests of 3, 6, 12 and 15 MHz yield approximately 2.963, 5.714, 11.429 and 13.333 MHz respectively. The remaining nine rates divide evenly. These rates exclude gaps between transactions.
 
-At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits; one BYPASS bit makes it 41 → 48. Slower links and raw JTAG vectors keep the exact requested count (e.g. raw 46 = 40 DMA + 6 GPIO).
+At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits. One BYPASS bit adds one clock and rounds the scan up to 48. Slower links and raw JTAG vectors keep the exact requested count.
 
-A 48-TCK block transmits 48 waveform bytes and captures 6 TDO bytes in an 8-byte DMA buffer (capacity rounded to a whole 32-bit word) (56 TCK: 7 in 8). The delimiter ends capture at 6 or 7, not at buffer capacity; any other completion count fails the scan without replay. The edge model verifies these cases. On a real C6, check the final partial GDMA word, TCK count and readback before quoting throughput.
+All 13 four-wire JTAG rates divide evenly from 240 MHz. Each waveform byte spans one TCK period. A raw 46-clock scan uses one DMA transfer with 46 clock pulses followed by two bytes that hold TCK low. For capture, the probe completes the last byte inside the receiver and clears unused bits before returning data. The target sees exactly 46 rising edges. Nominal rates exclude individual GPIO clocks and gaps between DMA blocks.
+
+A 48-clock scan captures 6 TDO bytes and a 56-clock scan captures 7. Both use an 8-byte DMA buffer aligned to a whole 32-bit word. A mismatched receive count fails the scan without replay.
 
 Ordinary reads (`0x12`), stream reads (`0x15`) and explicit SBA reads (`0x27`) assume repeatable RAM. Their aligned 32-bit SBA path and contiguous RTT RAM segments may use [multi-frame DMA](DEVELOPMENT.md#risc-v-ram-reads). The probe has no target memory map. Use exact SBA (width flag `0x80`) for MMIO, FIFOs and read-clear registers. Writes, exact operations and periodic samples keep their existing paths.
 

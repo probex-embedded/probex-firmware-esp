@@ -71,14 +71,21 @@ static int parlio_rx_unit_receive(int u,uint8_t *rx,size_t size,parlio_receive_c
 static int parlio_rx_soft_delimiter_start_stop(int u,int d,bool start){
     (void)u; (void)d; if(!start)pending=NULL;return 0;
 }
+/* RX-only clock pulses sample ones to make missing final-byte masks visible. */
+static void wire_finish_rx_byte(unsigned bits){
+    assert(pending && !data[2] && bits && bits<8 && rindex+bits==8*expected_rx);
+    for(unsigned i=0;i<bits;i++,rindex++)pending[rindex/8]|=1U<<(rindex%8);
+}
 static int parlio_tx_unit_transmit(int u,uint8_t *b,size_t bits,const parlio_transmit_config_t *c){
     (void)u;assert(!gpio && !(bits%32) && bits && bits/8<=512);
     tx_bytes=bits/8;
     if(pending) assert(tx_bytes==expected_rx*8U);
+    unsigned pad=0;
     dmas++;for(size_t i=0;i<bits/8;i++){
-        unsigned lo=b[i]&15,hi=b[i]>>4;assert(!(lo&4) && hi==(lo|4));
+        if(!b[i]){set(2,false);pad++;continue;}
+        unsigned lo=b[i]&15,hi=b[i]>>4;assert(!pad && !(lo&4) && hi==(lo|4));
         set(2,false);set(0,lo&1);set(1,lo&2);set(2,true);
-    }set(2,!!(c->idle_value&4));return 0;
+    }assert(pad<8);set(2,!!(c->idle_value&4));return 0;
 }
 static int parlio_tx_unit_wait_all_done(int u,int timeout){(void)u;assert(timeout>0);return 0;}
 static int parlio_rx_unit_wait_all_done(int u,int timeout){
@@ -157,10 +164,12 @@ int main(void){
   for(int read=0;read<2;read++){
    edges=gpio_edges=dmas=0; memset(w.rx_buf,0xff,sizeof w.rx_buf);
    assert(esp_parlio_wire_xfer(&w,n,read,0) && !data[2] && edges==n && !pending);
-   if(n>=32)assert(dmas && gpio_edges<32 && gpio_edges%8U==n%8U);
-   if(n>=32 && n<=128)assert(dmas==1 && gpio_edges==n%8U);
-   if(n==520)assert(dmas==1 && gpio_edges==8);
-   if(read && n%8U==0 && n/8U<sizeof w.rx_buf) assert(w.rx_buf[n/8U]==0xff);
+   if(n==1)assert(!dmas && gpio_edges==1);
+   if(n>=2)assert(dmas && gpio_edges<=1 && (!gpio_edges || n%8U==1));
+   if(n>=2 && n<=128)assert(dmas==1 && !gpio_edges && tx_bytes==((n+7U)&~7U));
+   if(n==520)assert(dmas==2 && !gpio_edges && tx_bytes==8);
+   if(read && n%8U)assert(!(w.rx_buf[n/8U]>>(n%8U)));
+   if(read && (n+7U)/8U<sizeof w.rx_buf)assert(w.rx_buf[(n+7U)/8U]==0xff);
    if(read && (n==40||n==48||n==56||n==64))
      assert(dmas==1 && expected_rx==n/8U && rx_capacity==8 && tx_bytes==n);
    if(read)for(unsigned i=0;i<n;++i)assert(((w.rx_buf[i/8]>>(i%8))&1)==tdo(i));

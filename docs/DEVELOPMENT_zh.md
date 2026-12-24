@@ -72,7 +72,15 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
    - 示波器核验 20 MHz / 10 MHz 边沿对齐与信号完整性，完成全协议真机连接测试。
    - 实板验证 SBA 多帧读取。专用 `rtt_read` 和 `periodic_batch` 回调尚未接入。
 
-C6 的 PARLIO TX 使用 TDI/TMS/TCK 三个数据位，按每个 TCK 两个样本编码；RX 使用实际 TCK，完整 DMA 块之后使用 GPIO 精确完成尾部。短序列与尾部实际速度可能低于标称频率。C6 的 64 位协议时间戳按标称 CPU 频率缩放单调微秒时间（分辨率 1 µs），GPIO 热路径仍直接读取 32 位周期计数器。若使用 CLI BLE 配网，需激活 ESP-IDF 环境并安装其 test-specific Python 依赖（`install.sh --enable-test-specific`，随后重新 source export.sh）。
+C6 的 64 位协议时间戳按标称 CPU 频率缩放单调微秒时间（分辨率 1 µs），GPIO 热路径仍直接读取 32 位周期计数器。若使用 CLI BLE 配网，需激活 ESP-IDF 环境并安装其 test-specific Python 依赖（`install.sh --enable-test-specific`，随后重新 source export.sh）。
+
+### 四线 JTAG 时钟
+
+PARLIO TX 的数据线 0、1、2 分别输出 TDI、TMS 和 TCK。240 MHz 时钟源按每拍两个样本分频，100 kHz 和 500 kHz 分别使用 1200 和 240 分频。单拍仍由 GPIO 输出。若 PARLIO 初始化失败，1 MHz 及以下可回退到 GPIO，此时频率可能降低。
+
+C6 v0.1 与 ESP-IDF 6.1.1 实测，外部 TCK 输入下 RX_CLK_EDGE_SEL 为 0 时采到上升沿数据，对应 SDK 的 `PARLIO_SAMPLE_EDGE_NEG`。升级 SDK 后应复测。在两个半周期送出互补位，检查接收值与上升沿的位序一致。非整字节扫描在 TX 结束且 TCK 为低后，仅翻转 RX 时钟输入的反相位，使接收器完成最后一个字节。不要切换时钟源或在引脚上补拍。
+
+用 DSLogic 在 1 GS/s 下核对了 13 档时钟、7 拍复位、17/31/46 拍原始向量、Arm 40 拍扫描和 2/4/8 帧 DMI。片内回环验证了接收位序。外部 TDO、目标 ACK 和实际 RAM 吞吐仍需接目标板验证。
 
 ### Arm SWD 请求与 ACK
 

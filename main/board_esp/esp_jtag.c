@@ -123,12 +123,10 @@ bool probex_board_debug_pins_acquire(uint32_t clock_hz)
     /* Drive TMS directly to target when using external 74LVC1G125 buffer. */
     esp_fast_gpio_setup_bidir(ESP_PIN_DATA_NOE, true, false);
 #endif
-    /* Use PARLIO TX+RX DMA for >= 1 MHz (up to 20 MHz exact integer divide on C6). */
-    if (hz >= 1000000U) {
-        s_use_parlio = esp_parlio_wire_init(&s_parlio, hz, ESP_PIN_TCK,
-                                            ESP_PIN_TDI, ESP_PIN_TMS, ESP_PIN_TDO,
-                                            PARLIO_SAMPLE_EDGE_POS, PARLIO_SHIFT_EDGE_NEG);
-    }
+    /* Two samples per TCK. The C6 240 MHz PLL divides exactly for every
+     * advertised rate, including /1200 at 100 kHz and /240 at 500 kHz. */
+    s_use_parlio = esp_parlio_wire_init(&s_parlio, hz, ESP_PIN_TCK,
+                                       ESP_PIN_TDI, ESP_PIN_TMS, ESP_PIN_TDO);
     if (!s_use_parlio) {
         if (hz > 1000000U) {
 #if ESP_PIN_DATA_NOE >= 0
@@ -463,7 +461,7 @@ uint64_t probex_wire_jtag_sba_burst(const uint8_t *write_data, uint8_t *read_dat
         const unsigned block = wire_block_index(frames * clocks);
         if (wire_block_clocks(block) != frames * clocks ||
             !sba_burst_allowed(stream, abort_generation, epoch) ||
-            !wire_dma_block(&s_parlio, block, true, 0U) ||
+            !wire_dma_block(&s_parlio, block, true, 0U, 0U) ||
             !sba_burst_allowed(stream, abort_generation, epoch))
             return failed | done;
 
