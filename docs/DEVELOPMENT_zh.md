@@ -56,7 +56,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
 | `PROBEX_SWD_SPI_FAST` | `y` | 直接读写 SPI2 FIFO。关闭后使用 ESP-IDF 轮询事务。 |
 | `PROBEX_SWD_BURST_IDLE` | `y` | 启用直接 FIFO 和请求与 ACK 合并时，将连续 MEM-AP 读取的两拍空闲并入下一笔请求头。最后一笔仍单独发送空闲拍。 |
-| `PROBEX_SWD_DEDIC_READ` | 满足依赖时为 `y` | 20 MHz 连续读取 DRW 时使用 Dedicated GPIO。关闭后全程走 SPI2。 |
+| `PROBEX_SWD_DEDIC_READ` | 满足依赖时为 `y` | 20 MHz 连续读取 DRW 和固定地址采样时使用 Dedicated GPIO。关闭后全程走 SPI2。 |
 | `PROBEX_SWD_DEDIC_WRITE` | 依赖读取加速，默认 `y` | 20 MHz 多字 DRW 写入使用 Dedicated GPIO。单独关闭本项可保留读取加速。 |
 | `PROBEX_SWD_DIAGNOSTICS` | `n` | 台架诊断。在 RAM 保存 SWD 各种 ACK 的计数和首次异常。 |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | SPI2 在一次事务内发送 SWD 请求头并接收 ACK。关闭后分两次收发，便于对比 |
@@ -114,7 +114,9 @@ RVSWD 接收时可预写停止命令，必须等 USR 清零后再关闭 MISO，�
 
 ### Arm SWD 请求与 ACK
 
-Dedicated GPIO 路径要求 CPU 固定在 160 MHz、使用 GPIO6/7、开启 SPI2 快速路径并关闭诊断。SPI2 负责配置、单字操作、首笔预读、RDBUFF 收尾和粘滞错误检查。仅多字 DRW 读写临时切换引脚，切换前若不满足条件则整段沿用 SPI2。读写汇编循环均位于 IRAM，每组最多 4 个字。组内关闭本地中断，组间恢复原 MIE 位，每组开始前检查取消请求。尾组按实际字数处理。
+Dedicated GPIO 路径要求 CPU 固定在 160 MHz、使用 GPIO6/7、开启 SPI2 快速路径并关闭诊断。SPI2 负责配置、普通单字操作、连续读取的首笔预读、RDBUFF 收尾和粘滞错误检查。多字 DRW 读写和固定地址采样会临时切换引脚，切换前若不满足条件则整段沿用 SPI2。读写汇编循环均位于 IRAM，每组最多 4 个字。组内关闭本地中断，组间恢复原 MIE 位，每组开始前检查取消请求。尾组按实际字数处理。
+
+20 MHz 单地址 32 位采样时，单批和连续采样都关闭地址自增，每组流水读取只切换一次引脚。每个时间戳对应一次独立保护中断的 IRAM 汇编读取。探针丢弃首笔返回值，后续返回值写入前一个样本的记录，最后交回 SPI2 读取 RDBUFF。传输失败时终止该组，不重发。请求周期是最小间隔，实际抖动和 TCP 背压导致的间隙可从返回的时间戳计算。
 
 读取时交错执行当前位采样和上一位组字，校验通过后才保存。写入时利用请求头的空闲指令槽计算奇偶校验，收到 OK ACK 并完成换向后才发送数据。每字按低位在先发送 32 位数据、1 位校验和 2 拍低电平空闲。发生错误时立即停止，已发出的写入可能已生效，禁止重发。写入数据阶段按每位 8 个指令槽设计，20 MHz 波形及 1 MB/s 写入吞吐仍需实测。
 

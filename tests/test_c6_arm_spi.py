@@ -232,7 +232,9 @@ static void swd_dedic_release(void){}
 static bool swd_dedic_begin(void){starts++;return allow_dedic;}
 static void swd_dedic_end(void){finishes++;}
 static bool swd_dedic_read_burst(unsigned c,unsigned d,unsigned in,uint8_t *p,unsigned words){
- assert(0);return false;
+ assert(c==4 && d==8 && in==1 && p && words==1);
+ *p=42;
+ return write_result;
 }
 static bool swd_dedic_write_burst(unsigned c,unsigned d,unsigned in,const uint8_t *p,
                                    unsigned words,unsigned out){
@@ -370,7 +372,15 @@ static void check_swd_burst(void){
    assert(probex_swd_mem_ap_burst(5,expected_source,NULL)==write_result);
    assert(starts==4+ok&&finishes==1+ok&&writes==1+ok&&!phase_count&&!swd_transfers);
  }
+ uint8_t sample[4]={0};
+ assert(probex_swd_sample_acquire());
+ assert(probex_swd_sample_post(NULL) && probex_swd_sample_post(sample) && sample[0]==42);
+ write_result=false;
+ assert(!probex_swd_sample_post(sample) && !swd_transfers);
+ probex_swd_sample_release();
+ assert(starts==6 && finishes==3);
  allow_dedic=false;
+ assert(!probex_swd_sample_acquire());
 #endif
 }
 static void check_swd_gpio(unsigned hz){

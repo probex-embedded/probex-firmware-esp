@@ -14,6 +14,7 @@ HARNESS = r"""
 #define PROBEX_ENABLE_ARM 1
 #define PROBEX_DUAL_TRANSPORT 1
 #define ESP_PLATFORM 1
+#define CONFIG_PROBEX_SWD_DEDIC_READ 1
 #define PROBER_DEBUG_RAMFUNC
 #define PROBER_DEBUG_COLD_RAMFUNC
 #define PROBER_MAX_WIRE_PAYLOAD 4092
@@ -36,10 +37,32 @@ probex_status_t arm_jtag_batch_word(uint8_t f,uint32_t *v,bool *t) {abort();}
 probex_status_t arm_jtag_memory(uint8_t a,uint32_t b,unsigned n,const uint8_t *w,uint8_t *r) {abort();}
 debug_transport_status_t debug_transport_get_status(void) {abort();}
 void *probex_memcpy(void *dst,const void *src,size_t n) {return memcpy(dst,src,n);}
-bool probex_swd_mem_ap_burst(unsigned n,const uint8_t *w,uint8_t *r) {abort();}
 
 static bool active, fail_restore, fail_data;
 static uint32_t dpidr, targetid, idr, select_reg, posted, csw, data, expected_bank, desired;
+static bool dedicated, acquired;
+static unsigned attempts, spi_posts;
+bool probex_swd_sample_acquire(void) {
+    assert(active && !acquired && csw==0x03800042);
+    ++attempts;
+    acquired=dedicated;
+    return acquired;
+}
+void probex_swd_sample_release(void) {assert(acquired); acquired=false;}
+bool probex_swd_sample_post(uint8_t *prev) {
+    assert(acquired);
+    if (fail_data) return false;
+    if (prev) probex_store_le32(prev, posted);
+    posted=data++;
+    return true;
+}
+bool probex_swd_mem_ap_burst(unsigned n,const uint8_t *w,uint8_t *r) {
+    assert(!acquired && n==1 && !w && r);
+    spi_posts++;
+    probex_store_le32(r,posted);
+    posted=data++;
+    return true;
+}
 static unsigned writes, accessed;
 static unsigned first_ack, phases, fail_phase;
 static bool first_error;
@@ -63,7 +86,7 @@ bool probex_swd_start(uint32_t hz) {assert(!active);active=true;return true;}
 void probex_swd_stop(void) {assert(active);active=false;}
 bool probex_swd_exchange(uint8_t req, uint32_t *v, uint8_t *ack)
 {
-    assert(active);
+    assert(active && !acquired);
     *ack = 1;
     switch (req) {
     case DP_SELECT_W: select_reg = *v; return true;
@@ -153,6 +176,25 @@ int main(void)
         pending = false;
         arm_dap_close_batch();
         assert(!active && csw == 0x43800042);
+    }
+    for(unsigned mode=0;mode<4;mode++) {
+        setup(1);
+        dedicated=mode!=0;
+        attempts=spi_posts=0;
+        uint8_t buf[8];
+        assert(!arm_dap_sample_begin(20000000,1,0x20060000));
+        assert(!arm_dap_sample_post(NULL));
+        fail_data=mode==2;
+        if (fail_data) {
+            assert(arm_dap_sample_post(buf)==PROBER_STATUS_IO_FAULT && !acquired);
+        } else if(mode!=3) {
+            assert(!arm_dap_sample_post(buf) && !arm_dap_sample_flush(buf+4));
+            assert(!acquired && probex_load_le32(buf)==0xa55a0001 &&
+                   probex_load_le32(buf+4)==0xa55a0002);
+        }
+        assert(attempts==1 && spi_posts==(dedicated ? 0 : 2));
+        assert(!arm_dap_sample_end(1,false));
+        assert(!active && !acquired && csw==0x43800042);
     }
     setup(0); csw &= ~(1U<<23); desired = 0x43000052;
     assert(read_word(0) && csw == 0x43000042);
