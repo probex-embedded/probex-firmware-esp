@@ -1156,7 +1156,7 @@ probex_status_t tunnel_arm_handle(probex_session_t *session, const tunnel_frame_
         owners = PROBEX_PIN_JTAG | PROBEX_PIN_SWD;
     }
     if ((opcode == ARM_OP_MEM_READ || opcode == ARM_OP_MEM_WRITE || opcode == ARM_OP_PERIODIC_DUMP ||
-         opcode == ARM_OP_STRICT_DUMP ||
+         opcode == ARM_OP_STRICT_DUMP || (opcode == ARM_OP_RTT_STREAM && request->body_length) ||
          opcode == ARM_OP_RTT || opcode == ARM_OP_CORE_REGISTER_BATCH || opcode == ARM_OP_NRESET) &&
         probex_pin_require(owners) != PROBER_STATUS_OK) {
         return reply_status(reply, opcode, PROBER_STATUS_RESOURCE_CONFLICT);
@@ -1191,6 +1191,7 @@ probex_status_t tunnel_arm_handle(probex_session_t *session, const tunnel_frame_
 #endif
         return arm_paced_start(session, request, reply);
 #endif
+    case ARM_OP_RTT_STREAM:
     case ARM_OP_RTT:
         return tunnel_arm_rtt_handle(session, request, reply);
     case ARM_OP_CORE_REGISTER_BATCH:

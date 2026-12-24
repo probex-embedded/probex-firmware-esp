@@ -27,7 +27,8 @@ static const probex_board_info_t board = {.arm_core_banked_reads = true};
 const probex_board_info_t *probex_board_info(void) {return &board;}
 bool probex_board_swd_prepare_clock(uint32_t hz) {return true;}
 bool probex_board_voltage_matched_for_debug(void) {return true;}
-bool probex_transport_protocol_reset_pending(void) {return false;}
+static bool pending;
+bool probex_transport_protocol_reset_pending(void) {return pending;}
 bool arm_jtag_selected(void) {return false;}
 bool arm_jtag_active(void) {return false;}
 bool arm_jtag_uses_protocol_v1(void) {return false;}
@@ -146,6 +147,10 @@ int main(void)
         assert(arm_dap_window_begin(100000,ap,0x20060000) == PROBER_STATUS_OK);
         assert(select_reg == (expected_bank | 0x10));
         assert(arm_dap_window_end() == PROBER_STATUS_OK && select_reg == expected_bank);
+        pending = true;
+        arm_dap_close_batch();
+        assert(active && csw == desired);
+        pending = false;
         arm_dap_close_batch();
         assert(!active && csw == 0x43800042);
     }
