@@ -28,7 +28,7 @@ enum { ESP_PIN_TCK=6, ESP_PIN_TMS=7, ESP_PIN_TDI=18, ESP_PIN_TDO=2,
  SPI_DEVICE_NO_DUMMY=16,SPI_TRANS_USE_TXDATA=1,SPI_TRANS_USE_RXDATA=2,SPI_TRANS_VARIABLE_CMD=4,
  SPI_TRANS_VARIABLE_ADDR=8,SPI_TRANS_VARIABLE_DUMMY=16,SPI_TRANS_MULTILINE_ADDR=32,SPI_TRANS_MODE_DIO=64,
  PARLIO_SAMPLE_EDGE_POS=1,PARLIO_SHIFT_EDGE_NEG=1, ESP_PARLIO_MAX_BYTES=1024,
- PROBEX_PIN_JTAG,PROBEX_PIN_SWD,PROBEX_PIN_SPI, PROBER_STATUS_OK=0,PROBER_STATUS_INVALID_ARGUMENT=1,
+ PROBEX_PIN_JTAG,PROBEX_PIN_SWD,PROBEX_PIN_SPI,PROBEX_SWD_MIN_HZ=100000, PROBER_STATUS_OK=0,PROBER_STATUS_INVALID_ARGUMENT=1,
  PROBER_STATUS_IO_FAULT=2,PROBER_STATUS_RESOURCE_CONFLICT=3,PROBER_STATUS_NOT_CONFIGURED=4,
  PROBER_STATUS_UNAVAILABLE=5,PROBEX_SPI_MIN_HZ=50000,PROBEX_SPI_MAX_HZ=80000000,PROBER_MAX_WIRE_PAYLOAD=4092,PROBEX_SPI_MAX_DUMMY_UNITS=4
 };
@@ -36,20 +36,23 @@ typedef int esp_err_t;
 typedef int probex_status_t;
 #define CONFIG_XTAL_FREQ 40
 typedef enum {SPI_CLK_SRC_PLL_F80M=1, SPI_CLK_SRC_XTAL=2} spi_clock_source_t;
-typedef struct { int mode,clock_speed_hz,spics_io_num,queue_size,flags; spi_clock_source_t clock_source; } spi_device_interface_config_t;
+typedef struct { int mode,clock_speed_hz,spics_io_num,queue_size,flags,command_bits,address_bits,dummy_bits; spi_clock_source_t clock_source; } spi_device_interface_config_t;
 typedef spi_device_interface_config_t* spi_device_handle_t;
 typedef struct { int mosi_io_num,miso_io_num,sclk_io_num,quadwp_io_num,quadhd_io_num,max_transfer_sz,flags; } spi_bus_config_t;
 typedef struct { size_t length,rxlength; unsigned flags; uint16_t cmd; uint64_t addr;
- const void* tx_buffer; void* rx_buffer; unsigned char tx_data[4],rx_data[4]; } spi_transaction_t;
-typedef struct { spi_transaction_t base; int command_bits,address_bits,dummy_bits; } spi_transaction_ext_t;
+ union { const void* tx_buffer; uint8_t tx_data[4]; };
+ union { void* rx_buffer; uint8_t rx_data[4]; };
+} spi_transaction_t;
+typedef struct { spi_transaction_t base; uint8_t command_bits,address_bits,dummy_bits; } spi_transaction_ext_t;
 typedef struct { int command,address_lanes,data_lanes,address_len,dummy_clocks; uint32_t address; } probex_spi_phases_t;
 typedef struct { unsigned char tx_buf[1024],rx_buf[1024]; } esp_parlio_wire_t;
 static int clocks, jframes, fail_at=-1, jbits, jidle, transferred, phase_count, fail_phase=-1;
 static bool cs_high, cancel;
 static unsigned dummy;
-static uint64_t requests[8], responses[8], phase_data[10], mosi[10];
-static int phase_len[10];
-static bool phase_drive[10];
+enum { MAX_PHASES=256 };
+static uint64_t requests[8], responses[8], phase_data[MAX_PHASES], mosi[MAX_PHASES];
+static int phase_len[MAX_PHASES], swd_transfers, cancel_after=-1;
+static bool phase_drive[MAX_PHASES];
 static spi_device_interface_config_t devs[4], *last_dev; static int dev_count;
 bool probex_swd_rate_supported(uint32_t);
 #define esp_rate_supported_20m(x) (true)
@@ -65,7 +68,7 @@ bool probex_swd_rate_supported(uint32_t);
 #define esp_delay_cycles(...) ((void)0)
 #define probex_pal_irq_lock() 0
 #define probex_pal_irq_unlock(...) ((void)0)
-static int dma_mode = -1, lock_count, lock_error;
+static int dma_mode = -1, lock_count, lock_error, freq_error_khz;
 #define spi_bus_initialize(host,bus,mode) ((dma_mode=(mode)),ESP_OK)
 #define spi_bus_free(...) ESP_OK
 #define spi_device_acquire_bus(...) (lock_error ? -1 : (++lock_count,ESP_OK))
@@ -79,7 +82,7 @@ static void probex_store_le32(void* p,uint32_t v){memcpy(p,&v,4);}
 static int spi_bus_add_device(int host,const spi_device_interface_config_t* cfg,spi_device_handle_t* ptr){
  devs[dev_count]=*cfg; *ptr=&devs[dev_count++]; return ESP_OK;
 }
-static int spi_device_get_actual_freq(spi_device_handle_t dev,int* out){*out=dev->clock_speed_hz/1000;return ESP_OK;}
+static int spi_device_get_actual_freq(spi_device_handle_t dev,int* out){*out=dev->clock_speed_hz/1000+freq_error_khz;return ESP_OK;}
 static int spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t* t){
  last_dev=dev;
  if (!(dev->flags&SPI_DEVICE_3WIRE)){
@@ -92,12 +95,34 @@ static int spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t
    transferred+=(int)((dev->flags&SPI_DEVICE_HALFDUPLEX)?t->length+t->rxlength:t->length);
    return phase_count++==fail_phase?-1:0;
  }
- int i=phase_count++; if(i==fail_phase) return -1;
- bool reading=t->rxlength>0; phase_drive[i]=!reading;
+ /* Log logical wire phases separately from IDF submissions. A command can
+  * precede RX on C6, but a MOSI data phase cannot. */
+ assert(dev->flags==(SPI_DEVICE_3WIRE|SPI_DEVICE_HALFDUPLEX|SPI_DEVICE_NO_DUMMY|
+                     SPI_DEVICE_TXBIT_LSBFIRST|SPI_DEVICE_RXBIT_LSBFIRST));
+ assert(!dev->mode && dev->spics_io_num==-1 && !dev->command_bits && !dev->address_bits && !dev->dummy_bits);
+ assert(lock_count==1 && dma_mode==SPI_DMA_DISABLED && !cancel);
+ if(swd_transfers++==fail_phase) return -1;
+ if(swd_transfers==cancel_after) cancel=true;
+ bool reading=t->rxlength>0;
  const void* tx=t->flags&SPI_TRANS_USE_TXDATA?t->tx_data:t->tx_buffer;
  void* rx=t->flags&SPI_TRANS_USE_RXDATA?t->rx_data:t->rx_buffer;
+ assert(phase_count<MAX_PHASES);
+ if(reading){
+   assert(!t->length && !tx && rx);
+   if(t->flags&SPI_TRANS_VARIABLE_CMD){
+     int cmd_len=((spi_transaction_ext_t*)t)->command_bits;
+     assert(t->flags==(SPI_TRANS_VARIABLE_CMD|SPI_TRANS_USE_RXDATA));
+     assert((cmd_len==8||cmd_len==9)&&(t->rxlength==4||t->rxlength==5));
+     phase_len[phase_count]=cmd_len;
+     phase_drive[phase_count]=true;
+     mosi[phase_count++]=t->cmd;
+     assert(phase_count<MAX_PHASES);
+   }else assert(!(t->flags&~SPI_TRANS_USE_RXDATA));
+ }else assert(!rx);
+ int i=phase_count++;
+ phase_drive[i]=!reading;
  phase_len[i]=reading?t->rxlength:t->length;
- if(reading){assert(rx);memcpy(rx,&phase_data[i],(t->rxlength+7)/8);}
+ if(reading){memcpy(rx,&phase_data[i],(t->rxlength+7)/8);}
  else {assert((t->length&7)!=1);mosi[i]=0; if(tx)memcpy(&mosi[i],tx,(t->length+7)/8);
    if(t->flags&SPI_TRANS_VARIABLE_CMD){assert(((spi_transaction_ext_t*)t)->command_bits==1);
      mosi[i]=mosi[i]*2+t->cmd;phase_len[i]++;}}
@@ -133,29 +158,158 @@ static bool esp_jtag_scan_rti(const uint8_t *frame,uint8_t *out,unsigned n,uint3
  if(!esp_jtag_execute(padded,raw,n+min_idle))return false;
  memcpy(out,raw,(n+7)/8);return true;
 }
+/* Record the GPIO fallback at each SWCLK rising edge. */
+static uint64_t gpio_in, gpio_oe, gpio_out;
+static unsigned gpio_bits;
+static bool gpio_level, gpio_drive;
+static void swd_gpio_set(int pin,bool high){
+ if(pin==ESP_PIN_TMS)gpio_level=high;
+ if(pin==ESP_PIN_TCK && high){
+   assert(gpio_bits<64);
+   gpio_oe|=(uint64_t)gpio_drive<<gpio_bits;
+   gpio_out|=(uint64_t)(gpio_drive && gpio_level)<<gpio_bits++;
+ }
+}
+#undef esp_fast_gpio_output
+#undef esp_fast_gpio_get
+#define esp_fast_gpio_output(pin,en) do{if((pin)==ESP_PIN_TMS)gpio_drive=(en);}while(0)
+#define esp_fast_gpio_get(pin) ((gpio_in>>gpio_bits)&1U)
+#define esp_fast_gpio_set swd_gpio_set
 #include "esp_arm.c"
+#undef esp_fast_gpio_set
+#undef esp_fast_gpio_output
+#undef esp_fast_gpio_get
+#define esp_fast_gpio_output(...) ((void)0)
+#define esp_fast_gpio_get(...) false
 #include "esp_spi.c"
-static void reset_swd(uint8_t ack){phase_count=0;fail_phase=-1;memset(phase_data,0,sizeof phase_data);phase_data[1]=ack*2;}
+
+enum { request_transfers=2-CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK };
+static void reset_swd(uint8_t ack){
+ phase_count=swd_transfers=0;fail_phase=cancel_after=-1;cancel=false;
+ memset(phase_data,0,sizeof phase_data);
+ phase_data[1]=ack<<1;
+}
+static uint64_t with_parity(uint32_t value){
+ return value|((uint64_t)__builtin_parity(value)<<32);
+}
+static void check_packets(void){
+ static const uint8_t headers[]={
+   0x81,0xa3,0xa5,0x87,0xa9,0x8b,0x8d,0xaf,0xb1,0x93,0x95,0xb7,0x99,0xbb,0xbd,0x9f
+ };
+ for(unsigned req=0;req<32;req++)for(unsigned lead=0;lead<2;lead++)
+ for(unsigned ack=0;ack<8;ack++)for(unsigned turn=0;turn<2;turn++){
+   bool read=req&2, orun=req&16, valid=ack==1||ack==2||ack==4;
+   uint32_t initial=0x8421f013U^turn, incoming=0xd3c17e86U^turn, value=initial;
+   uint8_t a=0xff;
+   reset_swd(ack);
+   phase_data[1]|=0xe0|(turn?0x11:0); /* poison unused and turnaround bits */
+   phase_data[2]=with_parity(incoming)|((uint64_t)turn<<33);
+   assert(swd_wire_packet(4,req,&value,&a,2,lead)&&a==ack);
+   assert(phase_len[0]==8+lead&&phase_drive[0]&&mosi[0]==(headers[req&15]<<lead));
+   assert(phase_len[1]==(read?4:5)&&!phase_drive[1]);
+   assert(value==((read&&ack==1)?incoming:initial));
+   assert(phase_count==(read&&valid?4:3));
+   assert(swd_transfers==request_transfers+phase_count-2);
+   if(!valid){
+     assert(!phase_drive[2]&&phase_len[2]==(read?34:33));
+   }else if(read){
+     assert(!phase_drive[2]&&phase_len[2]==(ack==1||orun?34:1));
+     assert(phase_drive[3]&&phase_len[3]==(ack==1?2:8)&&!mosi[3]);
+   }else{
+     assert(phase_drive[2]&&phase_len[2]==(ack==1||orun?35:8));
+     assert(mosi[2]==(ack==1||orun?with_parity(initial):0));
+   }
+ }
+}
+static void check_swd_errors(void){
+ uint8_t a;uint32_t v=0;
+ reset_swd(1);phase_data[2]=1;
+ assert(!probex_swd_exchange(0xf,&v,&a)&&!v&&a==1);
+ assert(phase_count==4&&phase_drive[3]&&phase_len[3]==8&&!mosi[3]);
+ reset_swd(1);cancel=true;
+ assert(!probex_swd_exchange(0xf,&v,&a)&&a==SWD_NO_ACK&&!swd_transfers);
+ for(int read=0;read<=1;read++){
+   unsigned req=read?0xf:0xd;
+   for(int pos=0;pos<request_transfers+1+read;pos++){
+     reset_swd(1);fail_phase=pos;
+     assert(!probex_swd_exchange(req,&v,&a)&&swd_transfers==pos+1);
+     assert(a==(pos<request_transfers?SWD_NO_ACK:SWD_ACK_OK));
+   }
+   reset_swd(1);cancel_after=request_transfers;
+   assert(!probex_swd_exchange(req,&v,&a)&&swd_transfers==request_transfers&&phase_count==2);
+ }
+ /* Retry only WAIT. A leading idle is sent exactly once. */
+ reset_swd(2);phase_data[5]=2;phase_data[6]=with_parity(0x2ba01477);
+ assert(swd_wire_packet_retry(4,2,&v,&a,2,true)&&a==1&&v==0x2ba01477);
+ assert(phase_count==8&&phase_len[0]==9&&mosi[0]==0x14a&&phase_len[4]==8&&mosi[4]==0xa5);
+ reset_swd(2);for(unsigned i=0;i<SWD_MAX_ATTEMPTS;i++)phase_data[i*4+1]=4;
+ assert(swd_wire_packet_retry(4,2,&v,&a,2,false)&&a==2&&phase_count==4*SWD_MAX_ATTEMPTS);
+ reset_swd(2);assert(swd_wire_packet_retry(4,0x12,&v,&a,2,false)&&a==2&&phase_count==4);
+ reset_swd(4);assert(swd_wire_packet_retry(4,2,&v,&a,2,false)&&a==4&&phase_count==4);
+}
+static void check_swd_burst(void){
+ enum { words=64 };
+ uint32_t data[words];
+ reset_swd(1);
+ for(unsigned i=0;i<words;i++){
+   phase_data[4*i+1]=2;phase_data[4*i+2]=with_parity(0x10203040U+i);
+ }
+ assert(probex_swd_mem_ap_burst(words,NULL,(void*)data));
+ int reads=swd_transfers;
+ assert(reads==words*(request_transfers+2));
+ reset_swd(1);
+ for(unsigned i=0;i<words;i++)phase_data[3*i+1]=2;
+ assert(probex_swd_mem_ap_burst(words,(void*)data,NULL));
+ assert(swd_transfers==words*(request_transfers+1));
+ for(unsigned i=0;i<words;i++)assert(data[i]==0x10203040U+i&&mosi[3*i+2]==with_parity(data[i]));
+ printf("C6 SWD combined=%d, 64 MEM-AP words: %d read / %d write transactions\n",
+        CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK,reads,swd_transfers);
+ reset_swd(1);phase_data[4]=4; /* WAIT on the second write */
+ assert(!probex_swd_mem_ap_burst(words,(void*)data,NULL)&&phase_count==6);
+ assert(phase_len[5]==8&&!mosi[5]);
+}
+static void check_swd_gpio(unsigned hz){
+ uint8_t a;uint32_t v=0;
+ reset_swd(1);dev_count=0;gpio_bits=0;gpio_oe=gpio_out=0;gpio_drive=false;
+ gpio_in=(UINT64_C(1)<<9)|(with_parity(0x2ba01477)<<12);
+ assert(probex_swd_start(hz)&&!s_spi_swd_active&&dev_count==1&&!s_swd_dev);
+ assert(probex_swd_exchange(2,&v,&a)&&a==1&&v==0x2ba01477);
+ assert(!swd_transfers&&!lock_count&&gpio_bits==48&&gpio_out==0xa5);
+ assert(gpio_oe==(0xff|(UINT64_C(3)<<46)));
+ probex_swd_stop();
+}
+static void check_swd_rates(void){
+ static const unsigned hz[]={100000,500000,1000000,2000000,3000000,4000000,5000000,
+                             6000000,8000000,10000000,12000000,15000000,20000000};
+ static const unsigned div[]={800,160,80,40,27,20,16,14,10,8,7,6,4};
+ for(unsigned i=0;i<sizeof(hz)/sizeof(hz[0]);i++){
+   dev_count=0;
+   assert(probex_swd_start_sequence(hz[i])&&s_spi_swd_active&&lock_count==1&&dev_count==1);
+   assert(s_swd_dev->clock_source==SPI_CLK_SRC_PLL_F80M);
+   assert(s_swd_dev->clock_speed_hz==80000000U/div[i]&&s_swd_dev->clock_speed_hz<=hz[i]);
+   check_packets();
+   probex_swd_stop();assert(!lock_count);
+ }
+ dev_count=0;freq_error_khz=1;
+ assert(!probex_swd_start(15000000)&&!s_spi_swd_active&&!s_swd_dev&&!lock_count);
+ freq_error_khz=0;dev_count=0;
+}
 static void check_swd(void){
+ check_swd_rates();
  assert(probex_swd_start(20000000U) && dma_mode==SPI_DMA_DISABLED && lock_count==1);
  for(unsigned bits=1;bits<64;bits+=8){reset_swd(0);assert(probex_swd_sequence(bits,true,0xfedcba9876543211ULL,NULL));
  assert(phase_len[0]==bits && ((mosi[0]^0xfedcba9876543211ULL)&((1ULL<<bits)-1))==0);}
- for(unsigned read=0;read<=1;read++)for(unsigned orun=0;orun<=1;orun++)for(unsigned ack=1;ack<=4;ack*=2){
-   uint8_t a;uint32_t value=0xb3,size=__builtin_parity(value);
-   reset_swd(ack); phase_data[2]=((uint64_t)size<<32)|value;
-   unsigned req=(read?0xf:0xd)|(orun?16:0);assert(probex_swd_exchange(req,&value,&a)&&a==ack);
-   assert(phase_len[0]==8&&phase_drive[0]&&mosi[0]==(read?0x9f:0xbb));
-   assert(phase_len[1]==(read?4:5)&&!phase_drive[1]);
-   if(read){assert(!phase_drive[2]&&phase_len[2]==(ack==1||orun?34:1));assert(phase_drive[3]&&phase_len[3]==(ack==1?2:8));}
-   else {assert(phase_drive[2]);assert(phase_len[2]==(ack==1||orun?35:8));
-     if(ack==1||orun)assert(mosi[2]==(((uint64_t)size<<32)|value));}
- }
- uint8_t a;uint32_t v=0;reset_swd(1);phase_data[2]=1;assert(!probex_swd_exchange(0xf,&v,&a)&&!v);
- reset_swd(7);assert(probex_swd_exchange(0xf,&v,&a)&&a==7&&!phase_drive[2]&&phase_len[2]==34);
- reset_swd(1);cancel=true;assert(!probex_swd_exchange(0xf,&v,&a)&&phase_count==0);cancel=false;
- reset_swd(1);fail_phase=3;assert(!probex_swd_exchange(0xf,&v,&a));fail_phase=-1;
+ check_swd_errors();check_swd_burst();
  probex_swd_stop();assert(lock_count==0);dev_count=0;
+ /* A raw SWJ select followed immediately by a DP read at the SPI threshold. */
+ uint8_t a;uint32_t v=0;
+ reset_swd(0);phase_data[5]=2;phase_data[6]=with_parity(0x2ba01477);
+ assert(probex_swd_transfer(1000000,true,2,&v,&a)&&a==1&&v==0x2ba01477);
+ assert(!lock_count&&phase_count==8&&swd_transfers==4+request_transfers+2);
+ assert(phase_len[0]==50&&phase_len[1]==16&&mosi[1]==0xe79e&&phase_len[2]==50&&phase_len[3]==4);
+ assert(phase_len[4]==8&&mosi[4]==0xa5&&phase_len[5]==4&&!phase_drive[5]);
  lock_error=1;assert(!probex_swd_start(20000000U) && !s_spi_swd_active && !s_swd_dev && !lock_count);
+ check_swd_gpio(100000);check_swd_gpio(500000);check_swd_gpio(1000000);
  lock_error=0;dev_count=0;
 }
 static void check_jtag(void){
@@ -214,9 +368,13 @@ class C6ArmSpi(unittest.TestCase):
                         path.parent.mkdir(exist_ok=True, parents=True)
                         path.touch()
             (root/"main.c").write_text(MOCK+'\n#include "swd_wire.c"\n'+CASES)
-            subprocess.run(["cc","-std=c11","-O2","-Werror=implicit-function-declaration",
-                            "main.c","-o","test"], cwd=root, check=True)
-            subprocess.run(["./test"], cwd=root, check=True)
+            for combine in (0, 1):
+                with self.subTest(combine=combine):
+                    subprocess.run(["cc","-std=c11","-O2","-Werror=implicit-function-declaration",
+                                    "-fsanitize=undefined","-fno-sanitize-recover=undefined",
+                                    f"-DCONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK={combine}",
+                                    "main.c","-o","test"], cwd=root, check=True)
+                    subprocess.run(["./test"], cwd=root, check=True)
 
 if __name__ == "__main__":
     unittest.main()

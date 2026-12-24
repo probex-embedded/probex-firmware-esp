@@ -52,6 +52,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_TCP_PORT` | `7799` | TCP 监听端口 |
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | 单帧最大 ProbeX body 字节数 |
 | `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
+| `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | SPI2 在一次事务内发送 SWD 请求头并接收 ACK。关闭后分两次收发，便于对比 |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | 自定义 PoP（留空时由 MAC 派生 `px-xxxxxx`） |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | 配网完成后释放 BLE 内存 |
 | `PROBEX_PROV_RESET_GPIO` | `9` | 长按 3 秒清除 Wi-Fi 凭证的低有效按键引脚 |
@@ -72,6 +73,14 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
    - 实板验证 SBA 多帧读取。专用 `rtt_read` 和 `periodic_batch` 回调尚未接入。
 
 C6 的 PARLIO TX 使用 TDI/TMS/TCK 三个数据位，按每个 TCK 两个样本编码；RX 使用实际 TCK，完整 DMA 块之后使用 GPIO 精确完成尾部。短序列与尾部实际速度可能低于标称频率。C6 的 64 位协议时间戳按标称 CPU 频率缩放单调微秒时间（分辨率 1 µs），GPIO 热路径仍直接读取 32 位周期计数器。若使用 CLI BLE 配网，需激活 ESP-IDF 环境并安装其 test-specific Python 依赖（`install.sh --enable-test-specific`，随后重新 source export.sh）。
+
+### Arm SWD 请求与 ACK
+
+SPI2 三线模式下，探针用 [SPI 命令阶段](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases)按低位在先发送 8 位请求头。若有 1 拍前导空闲，则命令为 9 位。随后立即释放 SWDIO，读请求收 4 拍（换向 + 3 位 ACK），写请求再收 1 拍换向。中间不插入 dummy 时钟。固件判定 ACK 和 ORUNDETECT 后才决定数据阶段。SPI 事务失败时直接报错，避免重发已上总线的请求。
+
+SWD 报文和原始序列的 13 个档位均优先使用 SPI2。80 MHz 时钟源按请求值向上取整分频，实际档位见[协议说明](PROTOCOL_zh.md)。静态 `SWJ_PINS` 单独申请 GPIO。若 SPI2 初始化失败，1 MHz 及以下保留 GPIO 回退，速度可能降低。
+
+`python3 tests/test_c6_arm_spi.py` 会分别测试开关两种状态。ACK 正常且尾部空闲 2 拍时，每次读从 4 次 SPI 提交减至 3 次，写从 3 次减至 2 次。无前导空闲时两者仍各占 48 拍。已用 C6 v0.1 和 DSLogic U3Pro16 在 500 MS/s、1 GS/s 下核对 13 档时钟、请求头位序和换向拍数。仍需连接 Arm 目标检查 SWDIO 释放时刻、ACK 位置、WAIT/FAULT 恢复及连续读写吞吐。
 
 ### RISC-V 连续 RAM 读取
 

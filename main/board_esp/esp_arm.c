@@ -60,6 +60,10 @@ static void spi_swd_deinit(void)
 
 static bool spi_swd_init(uint32_t hz)
 {
+    /* All advertised SWD rates use representable C6 dividers, including
+     * 16 x 50 at 100 kHz. IDF's nearest-rate rounding overshoots 6 and 15 MHz. */
+    const uint32_t pll = 80000000U;
+    const uint32_t target_hz = pll / esp_ceil_div_u32(pll, hz);
     spi_bus_config_t buscfg = {
         .mosi_io_num = ESP_PIN_TMS, /* Native FSPID (GPIO 7) */
         .miso_io_num = -1,
@@ -74,7 +78,8 @@ static bool spi_swd_init(uint32_t hz)
     }
     spi_device_interface_config_t devcfg = {
         .mode = 0,
-        .clock_speed_hz = (int)hz,
+        .clock_source = SPI_CLK_SRC_PLL_F80M,
+        .clock_speed_hz = (int)target_hz,
         .spics_io_num = -1,
         .queue_size = 1,
         .flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX |
@@ -86,7 +91,10 @@ static bool spi_swd_init(uint32_t hz)
         return false;
     }
     /* Hold SPI2 bus lock for the whole SWD session so polling transfers skip mutex overhead. */
-    if (spi_device_acquire_bus(s_swd_dev, portMAX_DELAY) != ESP_OK) {
+    int actual_khz;
+    if (spi_device_get_actual_freq(s_swd_dev, &actual_khz) != ESP_OK ||
+        actual_khz != (int)(target_hz / 1000U) ||
+        spi_device_acquire_bus(s_swd_dev, portMAX_DELAY) != ESP_OK) {
         (void)spi_bus_remove_device(s_swd_dev);
         s_swd_dev = NULL;
         (void)spi_bus_free(SPI2_HOST);
@@ -119,7 +127,7 @@ void esp_arm_park(void)
 #endif
 }
 
-static bool arm_acquire(uint32_t hz, esp_arm_link_t next)
+static bool arm_acquire(uint32_t hz, esp_arm_link_t next, bool static_pins)
 {
     if (!arm_rate_supported(hz) || !probex_board_voltage_matched_for_debug() ||
         probex_transport_protocol_reset_pending()) {
@@ -138,13 +146,8 @@ static bool arm_acquire(uint32_t hz, esp_arm_link_t next)
     if (next == ESP_ARM_JTAG) {
         /* Both TAP clients must drive the same physical engine. */
         if (!probex_board_debug_pins_acquire(hz)) return false;
-    } else if (hz >= 1000000U) {
-        if (!spi_swd_init(hz)) {
-            if (hz > 1000000U) return false;
-            esp_fast_gpio_setup_bidir(ESP_PIN_TCK, true, false);
-            esp_fast_gpio_setup_bidir(ESP_PIN_TMS, false, false);
-        }
-    } else {
+    } else if (static_pins || !spi_swd_init(hz)) {
+        if (!static_pins && hz > 1000000U) return false;
         esp_fast_gpio_setup_input(ESP_PIN_TDO);
         esp_fast_gpio_setup_bidir(ESP_PIN_TCK, true, false);
         esp_fast_gpio_setup_bidir(ESP_PIN_TMS, false, false);
@@ -203,8 +206,9 @@ static inline IRAM_ATTR bool swd_bit_gpio(bool drive, bool out_bit)
     return in;
 }
 
-bool probex_swd_start(uint32_t hz) { return arm_acquire(hz, ESP_ARM_SWD); }
-bool probex_swd_start_sequence(uint32_t hz) { return arm_acquire(hz, ESP_ARM_SWD); }
+bool probex_swd_start(uint32_t hz) { return arm_acquire(hz, ESP_ARM_SWD, false); }
+bool probex_swd_start_sequence(uint32_t hz) { return probex_swd_start(hz); }
+bool probex_board_swd_pins_acquire(void) { return arm_acquire(PROBEX_SWD_MIN_HZ, ESP_ARM_SWD, true); }
 void probex_swd_stop(void) { esp_arm_park(); }
 
 IRAM_ATTR bool probex_swd_sequence(unsigned bits, bool drive, uint64_t tx, uint64_t *rx)
@@ -292,6 +296,32 @@ IRAM_ATTR bool swd_wire_phase(unsigned period, unsigned clocks, bool drive, uint
     return true;
 }
 
+IRAM_ATTR bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
+                                unsigned rx_bits, uint32_t *capture)
+{
+#if CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK
+    if (s_spi_swd_active) {
+        if (s_link != ESP_ARM_SWD || probex_transport_protocol_reset_pending()) return false;
+        /* C6 half-duplex allows a command followed by RX, but not TX data
+         * followed by RX. The first RX clock is the SWD turnaround. */
+        spi_transaction_ext_t t = {
+            .base = {
+                .flags = SPI_TRANS_VARIABLE_CMD | SPI_TRANS_USE_RXDATA,
+                .cmd = tx,
+                .rxlength = rx_bits,
+            },
+            .command_bits = tx_bits,
+        };
+        /* The request may already be on the wire. Never replay it on error. */
+        if (spi_device_polling_transmit(s_swd_dev, &t.base) != ESP_OK) return false;
+        *capture = t.base.rx_data[0] & ((1U << rx_bits) - 1U);
+        return true;
+    }
+#endif
+    return swd_wire_phase(period, tx_bits, true, tx, NULL, NULL) &&
+           swd_wire_phase(period, rx_bits, false, 0, capture, NULL);
+}
+
 IRAM_ATTR bool probex_swd_exchange(uint8_t request, uint32_t *data, uint8_t *ack)
 {
     if (s_link != ESP_ARM_SWD || !ack) return false;
@@ -332,7 +362,7 @@ bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t 
 
 /* Arm JTAG (PARLIO TX+RX up to 20 MHz) */
 bool probex_wire_arm_jtag_active(void) { return s_link == ESP_ARM_JTAG; }
-bool probex_wire_arm_jtag_start(uint32_t hz) { return arm_acquire(hz, ESP_ARM_JTAG); }
+bool probex_wire_arm_jtag_start(uint32_t hz) { return arm_acquire(hz, ESP_ARM_JTAG, false); }
 void probex_wire_arm_jtag_stop(void) { esp_arm_park(); }
 
 static inline void pack_ajtag_sym(uint8_t *buf, size_t idx, bool tdi, bool tms)

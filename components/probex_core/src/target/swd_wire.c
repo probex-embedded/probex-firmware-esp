@@ -14,8 +14,8 @@ bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *
     const uint8_t header = 0x81U | ((request & 15U) << 1U) | (__builtin_parity(request & 15U) << 5U);
     const bool read = (request & SWD_REQ_READ) != 0U;
     uint32_t response;
-    if (!swd_wire_phase(period, 8U + lead_idle, true, (uint32_t)header << lead_idle, NULL, NULL) ||
-        !swd_wire_phase(period, read ? 4U : 5U, false, 0, &response, NULL)) {
+    if (!swd_wire_request(period, 8U + lead_idle, (uint16_t)header << lead_idle,
+                          read ? 4U : 5U, &response)) {
         return false;
     }
     *ack = (response >> 1U) & 7U;

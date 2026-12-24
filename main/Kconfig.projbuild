@@ -25,6 +25,14 @@ menu "ProbeX ESP Configuration"
             Pin the ProbeX protocol and wire-driving task to Core 1 on dual-core
             chips to isolate timing from Wi-Fi/BLE ISRs on Core 0.
 
+    config PROBEX_SWD_COMBINE_REQUEST_ACK
+        bool "Combine SWD request and ACK in one SPI2 transaction"
+        default y
+        help
+            Send the request as a variable-length SPI command and sample
+            turnaround and ACK immediately afterwards. Disable to compare
+            against separate transfers on hardware. GPIO SWD is unchanged.
+
     choice PROBEX_JTAG_RAM_BURST
         prompt "Maximum PARLIO frames per RISC-V RAM read burst"
         default PROBEX_JTAG_RAM_BURST_2

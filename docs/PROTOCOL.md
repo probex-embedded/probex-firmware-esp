@@ -41,7 +41,7 @@ features from a board name:
 | `0x11` | Hardware SPI2 | `x1`/`x2` GDMA transfers on native FSPI IO_MUX (QSPI removed) |
 | `0x80` | Private GPIO/Reset | 6 logical GPIOs (`IO0`–`IO5`) + `nRST` / `nTRST` |
 
-On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO; tunnel `0x11` still uses GDMA.
+On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO. Tunnel `0x11` still uses GDMA. SWD uses an 80 MHz source and a divider that keeps the nominal SWCLK at or below the request. Requests of 3, 6, 12 and 15 MHz yield approximately 2.963, 5.714, 11.429 and 13.333 MHz respectively. The remaining nine rates divide evenly. These rates exclude gaps between transactions.
 
 At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits; one BYPASS bit makes it 41 → 48. Slower links and raw JTAG vectors keep the exact requested count (e.g. raw 46 = 40 DMA + 6 GPIO).
 

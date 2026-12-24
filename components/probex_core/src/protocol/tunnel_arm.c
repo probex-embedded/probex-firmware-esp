@@ -514,17 +514,20 @@ static probex_status_t handle_arm_swj_pins(const probex_session_t *session, cons
     }
     if (s_swj_transport && s_swj_transport != transport)
         tunnel_arm_release_swj_pins();
-    /* Static pin control must not install the ESP SPI2 clock/data mux.
-     * At this rate both detached links acquire native GPIO; no clocks are sent. */
+    if (!s_swj_transport) {
 #ifdef ESP_PLATFORM
-    const uint32_t pin_hz = PROBEX_SWD_MIN_HZ;
+        /* Even the slowest SWD sequence now uses SPI2. Static SWJ control
+         * needs the GPIO mux and must not generate a clock. */
+        const bool ready = jtag ? start_dfp_wire(PROBEX_SWD_MIN_HZ, true, attached)
+                                : probex_board_swd_pins_acquire();
 #else
-    const uint32_t pin_hz = 1000000U;
+        const bool ready = start_dfp_wire(1000000U, jtag, attached);
 #endif
-    if (!s_swj_transport && !start_dfp_wire(pin_hz, jtag, attached)) {
-        stop_dfp_wire(jtag);
-        status = dfp_wire_safety();
-        return reply_status(reply, opcode, status == PROBER_STATUS_OK ? PROBER_STATUS_UNAVAILABLE : status);
+        if (!ready) {
+            stop_dfp_wire(jtag);
+            status = dfp_wire_safety();
+            return reply_status(reply, opcode, status == PROBER_STATUS_OK ? PROBER_STATUS_UNAVAILABLE : status);
+        }
     }
     s_swj_transport = transport;
     s_swj_attached = attached;

@@ -35,7 +35,7 @@
 | `0x11` | 硬件 SPI2 | 原生 FSPI IO_MUX `x1`/`x2` GDMA 传输（已移除 QSPI） |
 | `0x80` | 私有 GPIO/复位 | 6 路逻辑 GPIO（`IO0`–`IO5`）+ `nRST` / `nTRST` |
 
-C6 的 SWD 短相位（最多 64 位）使用 SPI2 FIFO 轮询，普通 SPI 隧道 `0x11` 仍用 GDMA。
+C6 的 SWD 短相位（最多 64 位）使用 SPI2 FIFO 轮询，普通 SPI 隧道 `0x11` 仍用 GDMA。SWD 用 80 MHz 时钟源选择不超过请求值的分频档。请求 3、6、12、15 MHz 时，标称 SWCLK 分别约为 2.963、5.714、11.429、13.333 MHz。其余 9 档可整除。档位表示传输期间的时钟频率，不含事务间隙。
 
 8 MHz 及以上，仅 RV DMI 和 Arm JTAG-DP 的专用扫描允许在满足最小空闲拍数后，在 Run-Test/Idle 多发 0～7 拍。典型 DMI 帧本身 46 拍，要求至少空闲 0、7、18 拍时，实际分别为 48、56、64 拍。Arm 单 TAP 的 40 拍不用补，另有一个 BYPASS 位时则从 41 补到 48。低速与原始 JTAG 均保持请求拍数，例如 raw 46 拍为 40 拍 DMA + 6 拍 GPIO。
 

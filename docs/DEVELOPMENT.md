@@ -53,6 +53,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_TCP_PORT` | `7799` | TCP listener port |
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
+| `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | Custom PoP (empty derives `px-xxxxxx` from MAC) |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | Release BLE memory after Wi-Fi provisioning |
 | `PROBEX_PROV_RESET_GPIO` | `9` | Active-low button held 3 s to clear Wi-Fi creds |
@@ -73,6 +74,14 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
    - Qualify SBA read bursts on hardware. Dedicated `rtt_read` and `periodic_batch` callbacks remain unbound.
 
 C6 PARLIO TX encodes TDI/TMS/TCK on three data lanes (two TX samples per TCK). RX uses actual TCK; exact GPIO control and tail sequences may be slower than the requested wire clock. The 64-bit protocol timestamp scales monotonic microseconds by nominal CPU frequency (1 µs resolution); GPIO timing still uses the native 32-bit cycle counter. CLI BLE provisioning requires the activated ESP-IDF environment and the test-specific Python dependencies (`install.sh --enable-test-specific`, then source export.sh again).
+
+### Arm SWD request and ACK
+
+In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI command phase](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases). One optional leading idle clock extends the command to 9 bits. The probe releases SWDIO and samples four clocks for reads (turnaround and three ACK bits) or five for writes (one more turnaround). There are no dummy clocks. Firmware checks ACK and ORUNDETECT before deciding whether to transfer data. A failed SPI transaction ends the exchange without replaying the request.
+
+SWD packets and raw sequences use SPI2 at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+
+Run `python3 tests/test_c6_arm_spi.py` to test both settings. With an OK response and two trailing idle clocks, reads drop from four SPI submissions to three and writes from three to two. Each still uses 48 wire clocks without a leading idle. Captures on a C6 v0.1 with a DSLogic U3Pro16 at 500 MS/s and 1 GS/s verified all 13 clock rates, header bit order and turnaround clock counts. An Arm target is still needed to check SWDIO release timing, ACK position, WAIT/FAULT recovery and sustained throughput.
 
 ### RISC-V RAM reads
 
