@@ -130,4 +130,7 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     PROBER_USB_PRODUCT="ProbeX ESP Wi-Fi"
     PROBER_USB_SERIAL_PREFIX="PXESP-"
 )
+if(CONFIG_PROBEX_SWD_DIAGNOSTICS)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PROBEX_SWD_DIAGNOSTICS=1)
+endif()
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2)

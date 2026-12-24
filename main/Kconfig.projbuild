@@ -43,6 +43,15 @@ menu "ProbeX ESP Configuration"
             IDF transaction for every short transfer. Disable to compare
             against the polling driver.
 
+    config PROBEX_SWD_DIAGNOSTICS
+        bool "Record SWD ACKs and the first wire error (bench only)"
+        depends on IDF_TARGET_ESP32C6
+        default n
+        help
+            Keep counters and first-error metadata in RAM. Read or clear them
+            via the diagnostic control command. No target data is retained.
+            The extra instrumentation changes packet timing.
+
     config PROBEX_TWOWIRE_SPI
         bool "Use SPI2 for cJTAG OScan1 and WCH RVSWD"
         depends on IDF_TARGET_ESP32C6

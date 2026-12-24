@@ -7,9 +7,69 @@
 
 #include <stddef.h>
 
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#include "swd_diag.h"
+
+static swd_diag_report_t s_report;
+static swd_diag_frame_t s_frame;
+static bool s_in_span;
+static uint32_t s_span, s_drw, s_started, s_previous, s_request, s_ack;
+
+void swd_diag_read(swd_diag_report_t *out, bool clear)
+{
+    *out = s_report;
+    if (clear) {
+        s_report = (swd_diag_report_t){0};
+        s_started = 0U;
+    }
+}
+
+void swd_diag_frame(swd_diag_frame_t frame)
+{
+    s_frame = frame;
+    s_in_span = false;
+    s_span = 0U;
+    s_drw = 0U;
+}
+
+void swd_diag_span(uint32_t address)
+{
+    s_in_span = true;
+    s_span = address;
+    s_drw = 0U;
+}
+
+PROBER_DEBUG_RAMFUNC
+static void record_first(unsigned kind, uint32_t ctrl)
+{
+    if (s_report.first_kind)
+        return;
+    s_report.first_kind = kind;
+    s_report.first_packet = s_report.packets;
+    s_report.first_request = s_request;
+    s_report.first_ack = s_ack;
+    s_report.first_frame = s_frame;
+    s_report.first_span = s_span;
+    s_report.first_drw = s_drw;
+    s_report.first_ctrl = ctrl;
+    s_report.previous_cycles = s_previous;
+    s_report.elapsed_cycles = probex_pal_cycles32_now() - s_started;
+}
+
+void swd_diag_sticky(uint32_t ctrl)
+{
+    ++s_report.sticky;
+    record_first(SWD_DIAG_STICKY, ctrl);
+}
+
+static inline __attribute__((always_inline))
+bool packet_transfer(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
+                     unsigned idle, bool lead_idle)
+#else
 PROBER_DEBUG_RAMFUNC
 bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
                      unsigned idle, bool lead_idle)
+#endif
 {
     const uint8_t header = 0x81U | ((request & 15U) << 1U) | (__builtin_parity(request & 15U) << 5U);
     const bool read = (request & SWD_REQ_READ) != 0U;
@@ -19,6 +79,12 @@ bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *
         return false;
     }
     *ack = (response >> 1U) & 7U;
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    s_ack = *ack;
+    ++s_report.ack[*ack];
+    if (*ack != SWD_ACK_OK)
+        record_first(SWD_DIAG_ACK, 0U);
+#endif
     if (*ack != SWD_ACK_OK && *ack != SWD_ACK_WAIT && *ack != SWD_ACK_FAULT) {
         /* Recover without driving an unrecognized response. */
         return swd_wire_phase(period, read ? 34U : 33U, false, 0, NULL, NULL);
@@ -34,6 +100,10 @@ bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *
             if (*ack == SWD_ACK_OK) {
                 const uint32_t word = (response << 2U) | prefix;
                 if (((response >> 30U) & 1U) != (uint32_t)__builtin_parity(word)) {
+#ifdef PROBEX_SWD_DIAGNOSTICS
+                    ++s_report.parity;
+                    record_first(SWD_DIAG_PARITY, 0U);
+#endif
                     (void)swd_wire_phase(period, 8U, true, 0, NULL, NULL);
                     return false;
                 }
@@ -48,6 +118,34 @@ bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *
     const unsigned trailing = *ack == SWD_ACK_OK ? idle : 8U;
     return trailing == 0U || swd_wire_phase(period, trailing, true, 0, NULL, NULL);
 }
+
+#ifdef PROBEX_SWD_DIAGNOSTICS
+PROBER_DEBUG_RAMFUNC
+bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
+                     unsigned idle, bool lead_idle)
+{
+    const uint32_t now = probex_pal_cycles32_now();
+    s_previous = s_started ? now - s_started : 0U;
+    s_started = now;
+    ++s_report.packets;
+    s_request = request;
+    s_ack = 8U; /* No ACK sampled. A sampled 0b111 is a separate case. */
+    if ((request & 15U) == 15U && s_frame.tag && s_in_span)
+        ++s_drw;
+    const uint32_t parity = s_report.parity;
+    const bool ok = packet_transfer(period, request, data, ack, idle, lead_idle);
+    if (!ok && s_report.parity == parity) {
+        if (s_ack == 8U) {
+            ++s_report.request_errors;
+            record_first(SWD_DIAG_REQUEST, 0U);
+        } else {
+            ++s_report.phase_errors;
+            record_first(SWD_DIAG_PHASE, 0U);
+        }
+    }
+    return ok;
+}
+#endif
 
 PROBER_DEBUG_RAMFUNC
 bool swd_wire_packet_retry(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,

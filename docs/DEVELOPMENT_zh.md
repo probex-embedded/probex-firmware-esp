@@ -28,6 +28,7 @@ probex-firmware-esp/
 │       ├── esp_twowire_spi.h       # cJTAG 与 RVSWD 共用的 SPI2 三线模式
 │       ├── esp_wch.c               # WCH SDI（RMT）+ RVSWD（SPI2）
 │       └── esp_spi.c               # 硬件 SPI2 + GDMA x1/x2（隧道 0x11）
+├── tools/swd_diag.py               # 读取 C6 SWD 诊断计数
 └── tools/ble_provision.py          # 桌面端 BLE Wi-Fi 配网辅助脚本
 ```
 
@@ -54,6 +55,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | 单帧最大 ProbeX body 字节数 |
 | `PROBEX_ENGINE_CORE` | `-1` | C6 只有一个应用核，不需要绑核 |
 | `PROBEX_SWD_SPI_FAST` | `y` | 直接读写 SPI2 FIFO。关闭后使用 ESP-IDF 轮询事务。 |
+| `PROBEX_SWD_DIAGNOSTICS` | `n` | 台架诊断。在 RAM 保存 SWD 各种 ACK 的计数和首次异常。 |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | SPI2 在一次事务内发送 SWD 请求头并接收 ACK。关闭后分两次收发，便于对比 |
 | `PROBEX_TWOWIRE_SPI` | `y` | cJTAG 使用 SPI2 与 PCNT，RVSWD 使用 SPI2。关闭后保留原 GPIO 实现，最高 1 MHz。 |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | 自定义 PoP（留空时由 MAC 派生 `px-xxxxxx`） |
@@ -119,11 +121,21 @@ C6 SPI2 接收的前三位是 ACK，读请求的第四位已经是 D0。报文�
 
 `python3 tests/test_c6_arm_spi.py` 覆盖合并和分段传输、WAIT、FAULT 及奇偶校验错误。ACK 正常且尾部空闲 2 拍时，合并后每次读从 4 次 SPI 提交减至 3 次，写从 3 次减至 2 次。无前导空闲时两者仍各占 48 拍。此前已用 C6 v0.1 和 DSLogic U3Pro16 在 500 MS/s、1 GS/s 下核对 13 档时钟、请求头位序和换向拍数。
 
+### ESP32-C6 SWD 诊断
+
+使用 `CONFIG_PROBEX_SWD_DIAGNOSTICS` 编译诊断版。断开调试客户端后，测试前运行 `python3 tools/swd_diag.py HOST --clear`，测试后运行 `python3 tools/swd_diag.py HOST`。工具仅建立 V2 控制会话，不发送 SWD 指令。诊断版私有控制命令 0x72 接受 `SWD1` 和一个操作字节（0 读取，1 读取并清零）。返回值按 `swd_diag_report_t` 排列，共 27 个小端 32 位字。记录跨连接保留，直至清零或重启。计数按 32 位回绕，诊断会增加耗时。
+
+每个采到的 ACK 值独立计数，区分 OK、WAIT、FAULT 和无效值。ACK 7 表示实际采到 111，采样前就失败则记 first_ack 8。奇偶校验失败也计入 ACK OK。首次异常跨帧保留。`first_kind` 取值为 0（无异常）、1（非 OK 应答）、2（奇偶校验错误）、3（请求阶段失败）、4（后续阶段失败）、5（内存操作完成时读到粘滞错误）。中途失败可能跳过状态读取，诊断本身不会额外发起 SWD 事务。
+
+原生内存读取中，`address` 是帧起始地址，`span` 是当前 TAR 起点，`drw` 是该段内从 1 开始的 DRW 请求序号。AP 读取返回上次请求的结果，因此收到 FAULT 的请求可能报告前一次访问的错误。最后两个字段以 CPU 周期为单位，分别记录相邻两次请求起点的间隔、当前请求开始到首次检测出异常的耗时。不保存目标内存内容。
+
 ### RP2350 原生 SWD
 
 仅在 DPIDR 探测无应答（ACK 7）时尝试一次 Dormant 唤醒。原生 SWD 内存命令核对 DPIDR、TARGETID 和 AP IDR 后，将 RP2350 的 AP 索引 0、1 分别映射到 `0x2000`、`0x4000` 的 APv2 组件。仅当 SDeviceEn 允许时，AHB5-AP 才使用安全访问。批次结束时恢复 CSW。其他 ADIv6 布局需通过 DAP 批次显式指定 APv2 地址。
 
 `python3 tests/test_c6_arm_memory.py` 覆盖目标选择、寄存器组切换、CSW 恢复和 ADIv5 回归。RP2350 实板测试在全部 13 档读取两个 Cortex-M33 的 CPUID（`0x411FD210`），并通过另一核心的 AP 交叉验证写入。写测试前应预留一段 SRAM 并保存原值，结束时通过两个 AP 核对恢复结果。
+
+**已知问题，暂缓排查（2026-12-24）。** Pico 2 的原生 SWD 连接和基本 RAM 读写已通过实板验证。Core 1（AP1）在 10 和 20 MHz 连续读取 SRAM 时偶发 `IO_FAULT`。现场反馈测试期间触发过复位，未同步记录复位时刻，无法确认与各次故障的因果关系。五次故障伴随 `ACK=FAULT` 和 `STICKYERR`，另一次只观察到 WAIT，均未发现读奇偶校验错误。若在无复位条件下复现，保留首次异常记录并对齐复位信号时间戳。
 
 ### RISC-V 连续 RAM 读取
 

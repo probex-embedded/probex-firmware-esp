@@ -13,6 +13,9 @@
 #include "probex_layout.h"
 #include "probex_memory.h"
 #include "probex_pal.h"
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#include "swd_diag.h"
+#endif
 #include "probex_transport.h"
 
 /* SWD request fields APnDP, RnW and A[3:2]. */
@@ -1038,6 +1041,9 @@ probex_status_t dap_memory(uint32_t hz, uint8_t ap, uint32_t address, unsigned w
             success = dap_write(AP_TAR_W, address) &&
                       mem_ap_write_words(count, write_data + offset * 4U, count >= min_write ? burst_words : 0U);
         } else {
+#ifdef PROBEX_SWD_DIAGNOSTICS
+            swd_diag_span(address);
+#endif
             success = mem_ap_read_words(address, count, read_data + offset * 4U, burst_words, rtt);
         }
         offset += count;
@@ -1048,6 +1054,10 @@ probex_status_t dap_memory(uint32_t hz, uint8_t ap, uint32_t address, unsigned w
     if (success && !checked && !single_read)
         success = write_data ? dap_read_pair(DP_RDBUFF_R, DP_CTRL_STAT_R, &ctrl_stat)
                              : dap_word(DP_CTRL_STAT_R, &ctrl_stat);
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    if (success && (ctrl_stat & DP_STICKY_ERRORS))
+        swd_diag_sticky(ctrl_stat);
+#endif
     success = success && !(ctrl_stat & DP_STICKY_ERRORS);
     const bool cancelled = probex_transport_protocol_reset_pending();
     if (!keep_open || !success || cancelled)

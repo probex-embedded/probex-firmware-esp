@@ -13,6 +13,9 @@
 #include "board_hal.h"
 #include "debug_transport.h"
 #include "probex_pal.h"
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#include "swd_diag.h"
+#endif
 #include "probex_pin_arbiter.h"
 #include "probex_transport.h"
 #include "tunnel_riscv_debug.h"
@@ -944,8 +947,14 @@ static probex_status_t handle_arm_dap_memory(const probex_session_t *session, co
     }
 
     const uint8_t *write_data = read ? NULL : body + ARM_DAP_MEMORY_BODY_SIZE;
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    swd_diag_frame((swd_diag_frame_t){request->tag, hz, ap, address, words});
+#endif
     const probex_status_t status = arm_dap_memory(hz, ap, address, words, write_data, &reply->body[0],
                                                   session->arm_memory_queued);
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    swd_diag_frame((swd_diag_frame_t){0});
+#endif
     reply_status(reply, opcode, status);
     if (read && status == PROBER_STATUS_OK) {
         reply->body_length = words * 4U;

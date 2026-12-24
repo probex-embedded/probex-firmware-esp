@@ -21,6 +21,7 @@ MOCK = r"""
 #include <stdio.h>
 #define IRAM_ATTR
 #define PROBER_DEBUG_RAMFUNC
+static uint32_t probex_pal_cycles32_now(void){static uint32_t cycles;return ++cycles;}
 #define ESP_PIN_DATA_NOE (-1)
 enum { ESP_PIN_TCK=6, ESP_PIN_TMS=7, ESP_PIN_TDI=18, ESP_PIN_TDO=2,
  SPI2_HOST=2, SPI_DMA_CH_AUTO=1, SPI_DMA_DISABLED=0, SPICOMMON_BUSFLAG_MASTER=1, ESP_OK=0, portMAX_DELAY=1000,
@@ -340,6 +341,51 @@ static void check_swd_gpio(unsigned hz){
  assert(gpio_oe==(0xff|(UINT64_C(3)<<46)));
  probex_swd_stop();
 }
+#ifdef PROBEX_SWD_DIAGNOSTICS
+static void check_swd_diagnostics(void){
+ swd_diag_report_t r;
+ uint32_t v=0;
+ uint8_t ack;
+ swd_diag_read(&r,1);
+ swd_diag_frame((swd_diag_frame_t){123,20000000,1,0x20060000,64});
+ swd_diag_span(0x20060000);
+ reset_swd(1);assert(probex_swd_exchange(15,&v,&ack));
+ reset_swd(2);assert(probex_swd_exchange(15,&v,&ack)&&ack==SWD_ACK_WAIT);
+ swd_diag_frame((swd_diag_frame_t){0});
+ for(unsigned a=0;a<8;a++){
+   reset_swd(a);assert(probex_swd_exchange(2,&v,&ack)&&ack==a);
+ }
+ swd_diag_read(&r,0);
+ assert(r.packets==10&&r.first_kind==SWD_DIAG_ACK&&r.first_packet==2);
+ assert(r.first_request==15&&r.first_ack==2&&r.first_frame.tag==123&&r.first_frame.ap==1);
+ assert(r.first_span==0x20060000&&r.first_drw==2&&r.previous_cycles);
+ for(int i=0;i<8;i++)assert(r.ack[i]==1+(i==1||i==2));
+ swd_diag_read(&r,1);
+ reset_swd(1);phase_data[2]=1;
+ assert(!probex_swd_exchange(15,&v,&ack));
+ reset_swd(4);assert(probex_swd_exchange(8,&v,&ack));
+ swd_diag_read(&r,1);
+ assert(r.packets==2&&r.ack[1]==1&&r.ack[4]==1&&r.parity==1&&!r.phase_errors);
+ assert(r.first_kind==SWD_DIAG_PARITY&&r.first_ack==1&&!r.first_frame.tag);
+ reset_swd(1);fail_phase=0;assert(!probex_swd_exchange(2,&v,&ack));
+ swd_diag_read(&r,1);
+ assert(r.request_errors==1&&r.first_ack==8&&!r.ack[7]&&r.first_kind==SWD_DIAG_REQUEST);
+ reset_swd(1);fail_phase=request_transfers;assert(!probex_swd_exchange(2,&v,&ack));
+ swd_diag_read(&r,1);
+ assert(r.phase_errors==1&&r.ack[1]==1&&!r.parity&&r.first_kind==SWD_DIAG_PHASE);
+ reset_swd(1);assert(probex_swd_exchange(6,&v,&ack));
+ swd_diag_sticky(0xf0000020);
+ swd_diag_read(&r,1);
+ assert(r.sticky==1&&r.first_kind==SWD_DIAG_STICKY&&r.first_ctrl==0xf0000020);
+ swd_diag_read(&r,0);assert(!r.packets&&!r.first_kind&&!r.sticky);
+ swd_diag_frame((swd_diag_frame_t){124,1000000,1,0,1});
+ swd_diag_span(0);
+ reset_swd(4);assert(probex_swd_exchange(15,&v,&ack));
+ swd_diag_read(&r,1);
+ assert(r.first_span==0&&r.first_drw==1&&r.first_ack==4&&r.first_frame.tag==124);
+ swd_diag_frame((swd_diag_frame_t){0});
+}
+#endif
 static void check_swd_rates(void){
  static const unsigned hz[]={100000,500000,1000000,2000000,3000000,4000000,5000000,
                              6000000,8000000,10000000,12000000,15000000,20000000};
@@ -365,6 +411,9 @@ static void check_swd(void){
  for(unsigned bits=1;bits<64;bits+=8){reset_swd(0);assert(probex_swd_sequence(bits,true,0xfedcba9876543211ULL,NULL));
  assert(phase_len[0]==bits && ((mosi[0]^0xfedcba9876543211ULL)&((1ULL<<bits)-1))==0);}
  check_swd_errors();check_swd_burst();
+#ifdef PROBEX_SWD_DIAGNOSTICS
+ check_swd_diagnostics();
+#endif
 #if CONFIG_PROBEX_SWD_SPI_FAST
  /* An UPDATE timeout emits no clocks. A USR timeout must not replay. */
  for(unsigned update=0;update<=1;update++){
@@ -436,7 +485,7 @@ class C6ArmSpi(unittest.TestCase):
     def test_wire(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            for f in (BOARD/"esp_arm.c", BOARD/"esp_swd_spi.h", BOARD/"esp_spi.c", CORE/"swd_wire.c", CORE/"swd_wire.h"):
+            for f in (BOARD/"esp_arm.c", BOARD/"esp_swd_spi.h", BOARD/"esp_spi.c", CORE/"swd_wire.c", CORE/"swd_wire.h", CORE/"swd_diag.h"):
                 shutil.copy(f, root/f.name)
             for f in ("esp_arm.c", "esp_swd_spi.h", "esp_spi.c", "swd_wire.c"):
                 for include in re.findall(r'^#include "([^"]+)"', (root/f).read_text(), re.M):
@@ -445,12 +494,14 @@ class C6ArmSpi(unittest.TestCase):
                         path.parent.mkdir(exist_ok=True, parents=True)
                         path.touch()
             (root/"main.c").write_text(MOCK+'\n#include "swd_wire.c"\n'+CASES)
-            for combine, fast in ((0, 0), (1, 0), (0, 1), (1, 1)):
-                with self.subTest(combine=combine, fast=fast):
+            for combine, fast, diag in ((0, 0, False), (1, 0, False), (0, 1, False), (1, 1, False),
+                                        (0, 0, True), (1, 1, True)):
+                with self.subTest(combine=combine, fast=fast, diag=diag):
                     subprocess.run(["cc","-std=c11","-O2","-Werror=implicit-function-declaration",
                                     "-fsanitize=undefined","-fno-sanitize-recover=undefined",
                                     f"-DCONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK={combine}",
                                     f"-DCONFIG_PROBEX_SWD_SPI_FAST={fast}",
+                                    *(["-DPROBEX_SWD_DIAGNOSTICS=1"] if diag else []),
                                     "main.c","-o","test"], cwd=root, check=True)
                     subprocess.run(["./test"], cwd=root, check=True)
 
