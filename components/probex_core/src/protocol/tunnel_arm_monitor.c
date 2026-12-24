@@ -411,7 +411,7 @@ static void rtt_abort(void *ctx, probex_status_t status)
     ((rtt_stream_t *)ctx)->error = status;
 }
 
-static probex_stream_profile_t rtt_profile(void *ctx)
+static probex_stream_profile_t monitor_profile(void *ctx)
 {
     (void)ctx;
     return PROBEX_STREAM_PROFILE_COOPERATIVE;
@@ -480,7 +480,7 @@ static probex_status_t rtt_take(void *ctx, struct probex_vendor_tx_slot *slot, t
 static const probex_stream_ops_t rtt_ops = {
     .name = "arm-rtt", .tunnel = PROBER_TUNNEL_ARM, .owns_debug_batch = true,
     .allows_request = rtt_allow, .is_active = rtt_active, .has_ready_frame = rtt_ready,
-    .take_ready_frame = rtt_take, .abort = rtt_abort, .reset = rtt_reset, .profile = rtt_profile,
+    .take_ready_frame = rtt_take, .abort = rtt_abort, .reset = rtt_reset, .profile = monitor_profile,
 };
 
 probex_status_t tunnel_arm_rtt_handle(const probex_session_t *session, const tunnel_frame_t *request, tunnel_reply_t *reply)
@@ -556,6 +556,225 @@ probex_status_t tunnel_arm_rtt_handle(const probex_session_t *session, const tun
     if (!paced)
         arm_dap_close_batch();
     return status == PROBER_STATUS_OK ? status : reply_status(reply, opcode, status);
+}
+
+/* Only the engine task touches the producer. A completed buffer is immutable
+ * until copied into a transport slot. Keep the other available during TCP TX. */
+#define SAMPLE_REGIONS 8U
+#define SAMPLE_BYTES 64U
+typedef struct {
+    uint32_t address;
+    uint16_t words;
+} sample_region_t;
+
+typedef struct {
+    sample_region_t regions[SAMPLE_REGIONS];
+    uint32_t hz, timer_hz, frames, stalls;
+    uint64_t next, period;
+    uint16_t samples, width, used;
+    uint8_t ap, count, head, ready;
+    bool active, stalled;
+    probex_status_t error;
+} sample_stream_t;
+
+static sample_stream_t s_sample;
+static uint8_t s_buffers[2][PROBER_MAX_WIRE_PAYLOAD] __attribute__((aligned(4)));
+
+static bool sample_active(void *ctx)
+{
+    return ((sample_stream_t *)ctx)->active;
+}
+
+static bool sample_allow(const tunnel_frame_t *request)
+{
+    return (request->tunnel_id == PROBER_TUNNEL_ARM && request->opcode == ARM_OP_SAMPLE_STREAM &&
+            !request->body_length) ||
+           (request->tunnel_id == PROBER_TUNNEL_CONTROL && request->opcode == CONTROL_OP_RESET_SESSION);
+}
+
+static probex_status_t sample_close(sample_stream_t *s)
+{
+    probex_status_t status = s->error;
+    if (s->active) {
+        s->active = false;
+        if (s->width == 4U) {
+            const probex_status_t cleanup = arm_dap_sample_end(s->ap, false);
+            if (status == PROBER_STATUS_OK)
+                status = cleanup;
+        } else {
+            arm_dap_close_batch();
+        }
+    }
+    return status;
+}
+
+static void sample_reset(void *ctx)
+{
+    (void)sample_close(ctx);
+    memset(ctx, 0, sizeof(sample_stream_t));
+}
+
+static void sample_abort(void *ctx, probex_status_t status)
+{
+    ((sample_stream_t *)ctx)->error = status;
+}
+
+static bool sample_ready(void *ctx)
+{
+    sample_stream_t *s = ctx;
+    return (s->error || s->ready) && probex_transport_tx_ready();
+}
+
+static probex_status_t sample_take(void *ctx, struct probex_vendor_tx_slot *slot, tunnel_reply_t *reply)
+{
+    (void)slot;
+    sample_stream_t *s = ctx;
+    if (s->error) {
+        const probex_status_t error = s->error;
+        probex_stream_reset();
+        return reply_status(reply, ARM_OP_SAMPLE_STREAM, error);
+    }
+    reply_status(reply, ARM_OP_SAMPLE_STREAM, PROBER_STATUS_OK);
+    reply->body_length = ARM_DUMP_REPLY_SIZE + s->samples * (8U + s->width);
+    memcpy(reply->body, s_buffers[s->head], reply->body_length);
+    s->head ^= 1U;
+    --s->ready;
+    ++s->frames;
+    s->stalled = false;
+    return PROBER_STATUS_OK;
+}
+
+static const probex_stream_ops_t sample_ops = {
+    .name = "arm-sample", .tunnel = PROBER_TUNNEL_ARM, .owns_debug_batch = true,
+    .allows_request = sample_allow, .is_active = sample_active, .has_ready_frame = sample_ready,
+    .take_ready_frame = sample_take, .abort = sample_abort, .reset = sample_reset,
+    .profile = monitor_profile,
+};
+
+/* Acquire a bounded slice independently of TX readiness. Keep posted reads
+ * within a slice so a stop or reset never inherits a pending RAM read. */
+bool tunnel_arm_sample_poll(void)
+{
+    sample_stream_t *s = &s_sample;
+    if (!s->active || probex_transport_protocol_reset_pending())
+        return false;
+    if (s->error)
+        return true;
+    const uint64_t start = arm_monitor_ticks();
+    if (s->ready == 2U) {
+        if (start >= s->next && !s->stalled) {
+            ++s->stalls;
+            s->stalled = true;
+        }
+        return true;
+    }
+    if (s->next > start && s->next - start > s->timer_hz / 500U)
+        return s->ready != 0U;
+
+    /* Amortize TCP service while keeping stop requests responsive. */
+    const uint64_t deadline = start + 3U * (s->timer_hz / 1000U);
+    uint8_t *body = s_buffers[(s->head + s->ready) & 1U];
+    uint8_t *pending = NULL;
+    const unsigned limit = s->samples - s->used;
+    for (unsigned i = 0; i < limit; ++i) {
+        uint64_t now = arm_monitor_ticks();
+        if (now >= deadline || s->next > deadline)
+            break;
+        while (now < s->next) {
+            if (probex_transport_protocol_reset_pending())
+                return false;
+            now = arm_monitor_ticks();
+        }
+        uint8_t *record = body + ARM_DUMP_REPLY_SIZE + s->used * (8U + s->width);
+        probex_store_le64(record, now);
+        uint8_t *data = record + 8U;
+        if (s->width == 4U) {
+            s->error = arm_dap_sample_post(pending);
+            pending = data;
+        } else {
+            for (unsigned j = 0; j < s->count && !s->error; ++j) {
+                const sample_region_t *r = &s->regions[j];
+                s->error = arm_dap_memory(s->hz, s->ap, r->address, r->words, NULL, data, true);
+                data += r->words * 4U;
+            }
+        }
+        if (s->error)
+            return true;
+        ++s->used;
+        s->next = now + s->period;
+    }
+    if (pending)
+        s->error = arm_dap_sample_flush(pending);
+    if (!s->error && s->used == s->samples) {
+        probex_store_le32(body, s->timer_hz);
+        probex_store_le16(body + 4U, s->width);
+        probex_store_le16(body + 6U, s->samples);
+        ++s->ready;
+        s->used = 0;
+    }
+    return true;
+}
+
+probex_status_t tunnel_arm_sample_handle(const probex_session_t *session, const tunnel_frame_t *request,
+                                         tunnel_reply_t *reply)
+{
+    const uint8_t op = ARM_OP_SAMPLE_STREAM;
+    sample_stream_t *s = &s_sample;
+    if (!request->body_length) {
+        if (!s->active)
+            return reply_status(reply, op, PROBER_STATUS_INVALID_STATE);
+        const probex_status_t status = sample_close(s);
+        reply_status(reply, op, status);
+        if (status == PROBER_STATUS_OK) {
+            probex_store_le32(reply->body, s->frames);
+            probex_store_le32(reply->body + 4U, s->ready * s->samples + s->used);
+            probex_store_le32(reply->body + 8U, s->stalls);
+            reply->body_length = 12U;
+        }
+        probex_stream_reset();
+        return status;
+    }
+    if (probex_stream_is_active() || tunnel_riscv_debug_any_stream_active())
+        return reply_status(reply, op, PROBER_STATUS_BUSY);
+    if (request->body_length < ARM_DUMP_REQUEST_SIZE ||
+        (request->body_length - ARM_DUMP_REQUEST_SIZE) % ARM_DUMP_REGION_SIZE)
+        return reply_status(reply, op, PROBER_STATUS_LENGTH_MISMATCH);
+    const uint8_t *p = request->body;
+    const unsigned count = 1U + (request->body_length - ARM_DUMP_REQUEST_SIZE) / ARM_DUMP_REGION_SIZE;
+    const unsigned samples = probex_load_le16(p + 11U);
+    const uint32_t us = probex_load_le32(p + 13U);
+    if (arm_jtag_selected() || count > SAMPLE_REGIONS || !samples ||
+        (uint64_t)us * samples > ARM_DUMP_BATCH_SPAN_US)
+        return reply_status(reply, op, PROBER_STATUS_INVALID_ARGUMENT);
+    *s = (sample_stream_t){.hz = probex_load_le32(p), .ap = p[4], .count = count,
+                           .samples = samples, .timer_hz = probex_pal_timer_hz()};
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *r = p + (i ? ARM_DUMP_REQUEST_SIZE + (i - 1U) * ARM_DUMP_REGION_SIZE : 5U);
+        const uint32_t addr = probex_load_le32(r);
+        const unsigned width = probex_load_le16(r + 4U);
+        if (!width || ((addr | width) & 3U) || addr > UINT32_MAX - (width - 1U) ||
+            width > SAMPLE_BYTES - s->width)
+            return reply_status(reply, op, PROBER_STATUS_INVALID_ARGUMENT);
+        s->regions[i] = (sample_region_t){addr, width / 4U};
+        s->width += width;
+    }
+    if (ARM_DUMP_REPLY_SIZE + samples * (8U + s->width) > tunnel_response_limit(session))
+        return reply_status(reply, op, PROBER_STATUS_OVERFLOW);
+    if (!s->timer_hz)
+        return reply_status(reply, op, PROBER_STATUS_UNAVAILABLE);
+    s->period = ((uint64_t)us * s->timer_hz + 999999U) / 1000000U;
+    probex_status_t status = arm_monitor_transport(s->hz);
+    if (status == PROBER_STATUS_OK)
+        status = s->width == 4U ? arm_dap_sample_begin(s->hz, s->ap, s->regions[0].address)
+                                : arm_dap_prepare_read_batch(s->hz, s->ap);
+    if (status != PROBER_STATUS_OK)
+        return reply_status(reply, op, status);
+    s->active = true;
+    if (!probex_stream_register(&sample_ops, s)) {
+        sample_reset(s);
+        return reply_status(reply, op, PROBER_STATUS_BUSY);
+    }
+    return reply_status(reply, op, PROBER_STATUS_OK);
 }
 #else
 typedef int probex_tu_disabled_t;
