@@ -112,7 +112,15 @@ SPI2 三线模式下，探针用 [SPI 命令阶段](https://docs.espressif.com/p
 
 SWD 报文和原始序列的 13 个档位均优先使用 SPI2。80 MHz 时钟源按请求值向上取整分频，实际档位见[协议说明](PROTOCOL_zh.md)。静态 `SWJ_PINS` 单独申请 GPIO。若 SPI2 初始化失败，1 MHz 及以下保留 GPIO 回退，速度可能降低。
 
-`python3 tests/test_c6_arm_spi.py` 会分别测试开关两种状态。ACK 正常且尾部空闲 2 拍时，每次读从 4 次 SPI 提交减至 3 次，写从 3 次减至 2 次。无前导空闲时两者仍各占 48 拍。已用 C6 v0.1 和 DSLogic U3Pro16 在 500 MS/s、1 GS/s 下核对 13 档时钟、请求头位序和换向拍数。仍需连接 Arm 目标检查 SWDIO 释放时刻、ACK 位置、WAIT/FAULT 恢复及连续读写吞吐。
+C6 SPI2 接收的前三位是 ACK，读请求的第四位已经是 D0。报文适配层保存 D0，与下一段采样拼接后再校验奇偶位。GPIO 路径保留换向位，原始 SWJ 读取保留实际采样。申请引脚时，探针读取释放后的 SWCLK 电平，低电平选模式 0，高电平选模式 3，避免在独立命令之间多出上升沿。
+
+`python3 tests/test_c6_arm_spi.py` 覆盖合并和分段传输、WAIT、FAULT 及奇偶校验错误。ACK 正常且尾部空闲 2 拍时，合并后每次读从 4 次 SPI 提交减至 3 次，写从 3 次减至 2 次。无前导空闲时两者仍各占 48 拍。此前已用 C6 v0.1 和 DSLogic U3Pro16 在 500 MS/s、1 GS/s 下核对 13 档时钟、请求头位序和换向拍数。
+
+### RP2350 原生 SWD
+
+仅在 DPIDR 探测无应答（ACK 7）时尝试一次 Dormant 唤醒。原生 SWD 内存命令核对 DPIDR、TARGETID 和 AP IDR 后，将 RP2350 的 AP 索引 0、1 分别映射到 `0x2000`、`0x4000` 的 APv2 组件。仅当 SDeviceEn 允许时，AHB5-AP 才使用安全访问。批次结束时恢复 CSW。其他 ADIv6 布局需通过 DAP 批次显式指定 APv2 地址。
+
+`python3 tests/test_c6_arm_memory.py` 覆盖目标选择、寄存器组切换、CSW 恢复和 ADIv5 回归。RP2350 实板测试在全部 13 档读取两个 Cortex-M33 的 CPUID（`0x411FD210`），并通过另一核心的 AP 交叉验证写入。写测试前应预留一段 SRAM 并保存原值，结束时通过两个 AP 核对恢复结果。
 
 ### RISC-V 连续 RAM 读取
 
