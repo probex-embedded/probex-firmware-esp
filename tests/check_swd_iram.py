@@ -19,7 +19,7 @@ def check(path, dedicated=False, write=False):
         required.update({"arm_dap_sample_post", "probex_swd_sample_post", "probex_swd_sample_acquire",
                          "probex_swd_sample_release", "tunnel_arm_sample_poll"})
         # The pad handoff helpers can be inlined into probex_swd_mem_ap_burst.
-        required.update({"swd_dedic_read_burst", "esp_swd_dedic_active", "probex_tcp_reset_pending"})
+        required.update({"swd_dedic_read_burst", "swd_dedic_dap_read", "esp_swd_dedic_active", "probex_tcp_reset_pending"})
     with open(path, "rb") as stream:
         elf = ELFFile(stream)
         iram = elf.get_section_index(".iram0.text")

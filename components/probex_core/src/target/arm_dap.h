@@ -96,12 +96,13 @@ bool arm_dap_probe_swd(uint32_t hz, uint32_t *dpidr, uint8_t *ack);
 /** Access an ADIv6 AP register addressed by @p address.
  * @param[in] jtag true for JTAG, false for SWD. The caller owns the link.
  * @param[in] read true for a read, false for a write.
+ * @param[in] selected Previous operation in this batch read the same SWD AP register.
  * @param[in] address ADIv6 AP component register byte address.
  * @param[in,out] value 32-bit write payload or read destination.
  * @param[out] ack Wire acknowledgement from the operation.
  * @return ProbeX status for the selected AP register access.
  */
-probex_status_t arm_dap_batch_apv2(bool jtag, bool read, uint64_t address, uint32_t *value, uint8_t *ack);
+probex_status_t arm_dap_batch_apv2(bool jtag, bool read, bool selected, uint64_t address, uint32_t *value, uint8_t *ack);
 /** Execute a single extended MEM-AP access.
  * @param[in] jtag true for JTAG, false for SWD. The caller owns the link.
  * @param[in] request MEM-AP address, target byte address, architecture, width and direction.

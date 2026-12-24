@@ -81,6 +81,12 @@ Arm tunnel v1.3 adds `0x11`. Use `0x07` for a single batch. As with RTT, start r
 - Each push starts with `<IHH` for timer Hz, total width and sample count. Each record contains a 64-bit issue timestamp in timer ticks followed by the regions in request order. Use timestamps to detect gaps. If both buffers fill, acquisition pauses until a buffer is free. Missed periods are never replayed.
 - Send an empty `0x11` with a new tag to stop. Drain queued pushes until the matching response. The three little-endian uint32 counters report frames handed to TX, buffered samples discarded at stop and episodes of backpressure that delayed acquisition. The latter counts pauses, not missed samples.
 
+### Arm DAP batches
+
+Read the operation limit from byte 1 of the Arm capabilities reply (`0x0A`). This firmware accepts up to 64 operations per `0x0B` request within the negotiated frame sizes and the existing 20 ms clock budget. Split requests at slower clocks or for expensive operations. Use the returned completion count and ACK on failure. Never replay a partially executed batch blindly.
+
+At 20 MHz, SWD batches of four or more operations can use dedicated GPIO for reads. Writes and ORUNDETECT transfers retain SPI2 timing. Consecutive SWD APv2 reads of the same register share the selection, with fresh data and status checks on each operation.
+
 ## 3. Bluetooth LE Wi-Fi Provisioning
 
 - Framework: Espressif `espressif/network_provisioning` over **NimBLE**

@@ -15,6 +15,8 @@ bool swd_dedic_read_burst(uint32_t clk, uint32_t data, uint32_t input,
                           uint8_t *destination, unsigned words);
 bool swd_dedic_write_burst(uint32_t clk, uint32_t data, uint32_t input,
                            const uint8_t *source, unsigned words, uint32_t output_bit);
+bool swd_dedic_dap_read(uint32_t clk, uint32_t data, uint32_t input, uint32_t *word,
+                        uint32_t header, uint32_t output_bit, uint8_t *ack);
 bool esp_swd_dedic_active(void);
 
 static struct {

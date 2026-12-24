@@ -236,6 +236,14 @@ static bool swd_dedic_read_burst(unsigned c,unsigned d,unsigned in,uint8_t *p,un
  *p=42;
  return write_result;
 }
+static unsigned dap_header,dap_ack;
+static bool swd_dedic_dap_read(unsigned c,unsigned d,unsigned in,uint32_t *v,
+                               unsigned header,unsigned out,uint8_t *ack){
+ assert(c==4&&d==8&&in==1&&out==3&&header==dap_header);
+ *ack=dap_ack;
+ if(write_result)*v=0x12345678;
+ return write_result;
+}
 static bool swd_dedic_write_burst(unsigned c,unsigned d,unsigned in,const uint8_t *p,
                                    unsigned words,unsigned out){
  assert(c==4&&d==8&&in==1&&out==3&&p==expected_source&&words==5);
@@ -379,6 +387,22 @@ static void check_swd_burst(void){
  assert(!probex_swd_sample_post(sample) && !swd_transfers);
  probex_swd_sample_release();
  assert(starts==6 && finishes==3);
+ probex_swd_batch_enable();
+ uint32_t value=0;
+ uint8_t response;
+ for(unsigned req=0;req<16;req++)if(req&2){
+   dap_header=0x81|(req<<1)|(((req^(req>>1)^(req>>2)^(req>>3))&1)<<5);
+   dap_ack=1;write_result=true;
+   assert(probex_swd_exchange(req,&value,&response)&&response==1&&value==0x12345678);
+   write_result=false;
+   for(dap_ack=0;dap_ack<8;dap_ack++){
+     assert(probex_swd_exchange(req,&value,&response)==(dap_ack==2||dap_ack==4));
+     assert(response==dap_ack&&!swd_transfers);
+   }
+ }
+ reset_swd(1);
+ assert(probex_swd_exchange(18,&value,&response)&&swd_transfers);
+ s_dap_batch=false;
  allow_dedic=false;
  assert(!probex_swd_sample_acquire());
 #endif

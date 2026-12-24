@@ -34,7 +34,7 @@
 #define ARM_CORE_S_REGRDY        (1U << 16U)
 
 #define ARM_DFP_BATCH_VERSION        1U
-#define ARM_DFP_BATCH_MAX_OPS       16U
+#define ARM_DFP_BATCH_MAX_OPS       64U
 #define ARM_DFP_BATCH_MAX_US     20000U
 #define ARM_DFP_CAP_SWJ_OUT       0x01U
 #define ARM_DFP_CAP_SWD_IN        0x02U
@@ -273,7 +273,7 @@ static probex_status_t dfp_wire_safety(void)
     return PROBER_STATUS_OK;
 }
 
-static probex_status_t execute_dfp_dap_op(const arm_dfp_op_t *op, bool jtag,
+static probex_status_t execute_dfp_dap_op(const arm_dfp_op_t *op, const arm_dfp_op_t *prev, bool jtag,
                                          arm_dap_batch_result_t *result, uint64_t *value)
 {
     const uint8_t *data = op->data;
@@ -302,7 +302,12 @@ static probex_status_t execute_dfp_dap_op(const arm_dfp_op_t *op, bool jtag,
         return arm_dap_batch_select_target(probex_load_le32(data), data[4] != 0U, value, &result->ack);
     if (op->kind == ARM_DFP_OP_APV2) {
         uint32_t word = probex_load_le32(data + 12U);
-        const probex_status_t status = arm_dap_batch_apv2(jtag, data[0] != 0U, probex_load_le64(data + 4U),
+        /* Only an immediately preceding successful APv2 read leaves the
+         * same SELECT/SELECT1 context. Never cache register values. */
+        const uint64_t address = probex_load_le64(data + 4U);
+        const bool selected = prev && prev->kind == ARM_DFP_OP_APV2 && prev->data[0] &&
+                              probex_load_le64(prev->data + 4U) == address;
+        const probex_status_t status = arm_dap_batch_apv2(jtag, data[0] != 0U, selected, address,
                                                          &word, &result->ack);
         *value = word;
         return status;
@@ -638,6 +643,11 @@ static probex_status_t handle_execute_dap_batch(const probex_session_t *session,
 
     if (!jtag)
         arm_jtag_forget();
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* Amortize bundle allocation over several accesses. */
+    if (!jtag && hz == 20000000U && count >= 4U)
+        probex_swd_batch_enable();
+#endif
     const uint64_t started = probex_pal_cycles_now();
     unsigned completed = 0U;
     uint8_t ack = 0U;
@@ -658,7 +668,7 @@ static probex_status_t handle_execute_dap_batch(const probex_session_t *session,
             tunnel_arm_native_forget();
         status = jtag && (op->kind == ARM_DFP_OP_JTAG || op->kind == ARM_DFP_OP_SWJ_OUT)
             ? execute_dfp_jtag_op(op, hz, attached, &value)
-            : execute_dfp_dap_op(op, jtag, &receipt, &value);
+            : execute_dfp_dap_op(op, completed ? op - 1 : NULL, jtag, &receipt, &value);
         ack = receipt.ack;
         if (status != PROBER_STATUS_OK && !receipt.continued)
             break;
