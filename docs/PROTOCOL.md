@@ -60,7 +60,7 @@ On ESP32-C6, ARM `SWJ_PINS` can drive the clock, mode/data, JTAG TDI and target 
 Supported debug clock steps:
 - **JTAG / Arm JTAG / Arm SWD:** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz` (**13 steps**)
 - **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1 MHz` (**3 steps**)
-- **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**)
+- **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**). A regular slot spans 12 reference periods. Open-drain rise time limits the usable rate.
 - **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (upper bound, rounded down to an available divider rate and reported in integer Hz)
 
 ## 3. Bluetooth LE Wi-Fi Provisioning

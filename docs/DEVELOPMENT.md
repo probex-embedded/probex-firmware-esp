@@ -25,7 +25,7 @@ probex-firmware-esp/
 │       ├── esp_jtag.c              # 4-wire RISC-V JTAG (PARLIO TX+RX DMA)
 │       ├── esp_arm.c               # Arm SWD (polling SPI2 3-wire) + Arm JTAG (PARLIO)
 │       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG (direct GPIO)
-│       ├── esp_wch.c               # WCH SDI (RMT 80 MHz) + RVSWD (direct GPIO)
+│       ├── esp_wch.c               # WCH SDI (RMT) + RVSWD (dedicated GPIO)
 │       └── esp_spi.c               # Hardware SPI2 + GDMA x1/x2 (tunnel 0x11)
 └── tools/ble_provision.py          # Desktop BLE Wi-Fi provisioning helper
 ```
@@ -64,9 +64,9 @@ Wi-Fi reconnects with exponential backoff (1/2/4/8/16/30 s), retaining saved cre
 ## Hardware Acceleration & Status
 
 1. **Implemented (verified by cross-build, pending silicon/scope verification):**
-   - **PARLIO TX+RX DMA (up to 20 MHz):** 4-wire JTAG (RV & Arm), plus exact GPIO control sequences. cJTAG OScan1 and WCH RVSWD use direct GPIO (1 MHz requested maximum); no unsupported one-way-buffer acceleration.
+   - **PARLIO TX+RX DMA (up to 20 MHz):** 4-wire JTAG (RV & Arm), plus exact GPIO control sequences. cJTAG OScan1 uses direct GPIO and WCH RVSWD uses dedicated GPIO, both up to 1 MHz.
    - **SPI2 3-wire half-duplex polling (up to 20 MHz):** Arm SWD on native IO_MUX (`GPIO 6` / `GPIO 7`) with session-held bus lock and inline `TXDATA`/`RXDATA`.
-   - **RMT TX+RX at 80 MHz / 12.5 ns tick (up to 10 MHz):** WCH SDI open-drain on `GPIO 7`.
+   - **RMT TX+RX (up to 10 MHz reference):** WCH SDI open-drain on `GPIO 7`.
    - **SPI2 + GDMA `x1`/`x2` (tunnel `0x11`):** polling mode for short frames (`≤64 B`).
    - **Hot-path tuning:** `WIFI_PS_NONE` after BLE provisioning ends, direct FreeRTOS task notification wake (`xTaskNotifyGive`), `w1ts`/`w1tc` bank-0 GPIO helpers.
 2. **Next (Hardware Bring-Up & Optimization):**
@@ -82,6 +82,14 @@ PARLIO TX lanes 0, 1 and 2 drive TDI, TMS and TCK. With two samples per TCK the 
 On C6 v0.1 with ESP-IDF 6.1.1 and external TCK, RX_CLK_EDGE_SEL 0 (the SDK's `PARLIO_SAMPLE_EDGE_NEG`) captured the rising edge. Recheck after SDK updates by presenting complementary bits on opposite half cycles and comparing reception against the rising-edge pattern. For a partial byte, wait for TX to finish with TCK low and toggle only the RX clock input inversion bit. Keep the source connected and the output pad low.
 
 DSLogic captures at 1 GS/s covered all 13 rates, 7-clock reset, raw 17/31/46-clock vectors, 40-clock Arm scans and 2/4/8-frame DMI bursts. On-chip loopback checked receive bit order. External TDO, target ACKs and RAM throughput still need target testing.
+
+### WCH SDI and RVSWD timing
+
+SDI uses RMT for all 12 reference rates. The counter runs at 8 MHz for 100 kHz, 40 MHz for 500 kHz and 80 MHz for 1–10 MHz. Both low halves of the 512T reset fit the 15-bit duration fields. The driver rounds cumulative 12T slot boundaries at setup to avoid accumulating truncation error. At 9 MHz a slot takes 106 or 107 ticks. At 10 MHz it takes 96. Acquisition returns UNAVAILABLE if RMT cannot be allocated.
+
+GPIO7 is open drain. TX inversion in the GPIO matrix releases the pad when the channel starts at zero. RX checks the physical pulse count, known request header and BYPASS rise delay before publishing data. Measure TX timing separately from pad rise time. On a C6 v0.1 with only a DSLogic attached and the internal pull-up, idle-line reads were consistent through 3 MHz. At 4 MHz and above, pulses widened or merged. The usable rate depends on the pull-up, wiring, capacitance and target response.
+
+RVSWD uses IDF dedicated GPIO channels for clock, data and output enable. Each short frame has 52 slots and one stop clock. Absolute CPU cycle deadlines preserve read turnaround, narrow replies and MSB-first ordering. Run `python3 tests/test_c6_phy.py` and `python3 tests/test_c6_rvswd.py` to exercise timing and fault handling. Loopback leaves external ACKs, real targets and Wi-Fi load to be checked separately.
 
 ### Arm SWD request and ACK
 

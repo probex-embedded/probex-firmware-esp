@@ -25,7 +25,7 @@ probex-firmware-esp/
 │       ├── esp_jtag.c              # 4 线 RISC-V JTAG（PARLIO TX+RX DMA）
 │       ├── esp_arm.c               # Arm SWD（SPI2 3 线轮询）+ Arm JTAG（PARLIO）
 │       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG（直连 GPIO）
-│       ├── esp_wch.c               # WCH SDI（RMT 80 MHz）+ RVSWD（直连 GPIO）
+│       ├── esp_wch.c               # WCH SDI（RMT）+ RVSWD（专用 GPIO）
 │       └── esp_spi.c               # 硬件 SPI2 + GDMA x1/x2（隧道 0x11）
 └── tools/ble_provision.py          # 桌面端 BLE Wi-Fi 配网辅助脚本
 ```
@@ -63,9 +63,9 @@ Wi-Fi 断线时采用 1/2/4/8/16/30 秒退避重试，不自动清除凭证；�
 ## 硬件加速与当前状态
 
 1. **已实现（已通过交叉编译，待真机与示波器验证）：**
-   - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 与 WCH RVSWD 采用直连 GPIO（最高请求频率 1 MHz）。
+   - **PARLIO TX+RX DMA（最高 20 MHz）：** 4 线 JTAG（RV 与 Arm），配合精确 GPIO 控制序列。cJTAG OScan1 使用直连 GPIO，WCH RVSWD 使用专用 GPIO，均支持至 1 MHz。
    - **SPI2 3 线半双工轮询（最高 20 MHz）：** 原生 IO_MUX（`GPIO 6` / `GPIO 7`）Arm SWD，会话级持锁 + 内联 `TXDATA`/`RXDATA`。
-   - **RMT TX+RX 80 MHz / 12.5 ns（最高 10 MHz）：** `GPIO 7` 开漏 WCH SDI。
+   - **RMT TX+RX（参考频率最高 10 MHz）：** `GPIO 7` 开漏 WCH SDI。
    - **SPI2 + GDMA `x1`/`x2`（隧道 `0x11`）：** `≤64 B` 短帧自动走轮询模式。
    - **热路径优化：** 配网结束后关闭 Wi-Fi 省电（`WIFI_PS_NONE`）、直连 FreeRTOS 任务通知唤醒（`xTaskNotifyGive`）、`w1ts`/`w1tc` Bank-0 寄存器操作。
 2. **下一步（真机联调与进一步优化）：**
@@ -81,6 +81,14 @@ PARLIO TX 的数据线 0、1、2 分别输出 TDI、TMS 和 TCK。240 MHz 时钟
 C6 v0.1 与 ESP-IDF 6.1.1 实测，外部 TCK 输入下 RX_CLK_EDGE_SEL 为 0 时采到上升沿数据，对应 SDK 的 `PARLIO_SAMPLE_EDGE_NEG`。升级 SDK 后应复测。在两个半周期送出互补位，检查接收值与上升沿的位序一致。非整字节扫描在 TX 结束且 TCK 为低后，仅翻转 RX 时钟输入的反相位，使接收器完成最后一个字节。不要切换时钟源或在引脚上补拍。
 
 用 DSLogic 在 1 GS/s 下核对了 13 档时钟、7 拍复位、17/31/46 拍原始向量、Arm 40 拍扫描和 2/4/8 帧 DMI。片内回环验证了接收位序。外部 TDO、目标 ACK 和实际 RAM 吞吐仍需接目标板验证。
+
+### WCH SDI 与 RVSWD 时序
+
+SDI 的 12 档参考频率都使用 RMT 收发。100 kHz、500 kHz、1–10 MHz 分别使用 8、40、80 MHz 计数时钟，使 512T 复位的两个连续低半段都能放进 15 位时长字段。驱动在初始化时取整累计的 12T 时隙边界，消除逐位截断导致的频率偏差。9 MHz 档每槽占 106 或 107 个计数，10 MHz 档为 96 个计数。RMT 不可用时返回 UNAVAILABLE。
+
+GPIO7 使用开漏，TX 在 GPIO 矩阵中反相，使未启动时的低电平对应释放。接收器读取实际引脚，检查低脉冲数、已知请求头和 BYPASS 头的上升延迟，异常时不提交读数。用逻辑分析仪检查时，应分别观察发送时基和开漏上升延迟。C6 v0.1 只接 DSLogic、使用内部上拉时，100 kHz 至 3 MHz 空线回读稳定，4 MHz 起发现脉冲展宽或合并。实际可用速率取决于上拉、布线、电容和目标响应。
+
+RVSWD 使用 IDF 专用 GPIO 通道，独立控制时钟、数据和输出使能。短帧包含 52 个槽和 1 个停止时钟。CPU 按绝对周期数安排边沿，保留读换向、窄回复和 MSB 优先顺序。运行 `python3 tests/test_c6_phy.py` 和 `python3 tests/test_c6_rvswd.py` 检查时序与故障路径。片内回环不能验证外部 ACK、真实目标或 Wi-Fi 负载下的余量。
 
 ### Arm SWD 请求与 ACK
 

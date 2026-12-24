@@ -5,13 +5,16 @@
 /* Direct, open-drain SDI and bare-wire RVSWD for ESP32-C6. */
 #include "board_hal.h"
 #include "board_pins.h"
+#include "driver/dedic_gpio.h"
 #include "driver/gpio.h"
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_rx.h"
 #include "driver/rmt_tx.h"
+#include "esp_cpu.h"
 #include "esp_gpio_fast.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "hal/dedic_gpio_cpu_ll.h"
 #include "probex_pal.h"
 #include "probex_pin_arbiter.h"
 #include "probex_transport.h"
@@ -25,12 +28,49 @@
 enum esp_wch_wire { WCH_PARKED = 0, WCH_SDI, WCH_RVSWD };
 
 static volatile enum esp_wch_wire s_owner;
-static uint32_t s_ticks;
-static uint32_t s_sdi_ref_hz;
-static uint32_t s_sdi_sample;
+static uint32_t s_rvswd_half;
 static bool s_rvswd_narrow;
 
-/* RMT TX+RX state for 10 MHz WCH SDI */
+/* The GPIO matrix inverts TX so a stopped channel (0) releases the
+ * open-drain pad, including before the first transfer. RX sees the pad. */
+enum { SDI_PULL_LOW = 1, SDI_RELEASE = 0 };
+
+typedef struct {
+    uint32_t resolution_hz, idle_ns;
+    uint16_t short_low, long_low, threshold, end_high;
+    uint16_t reset_half, reset_high_half;
+    uint16_t slots[WCH_SDI_FRAME_SLOTS];
+} sdi_timing_t;
+static sdi_timing_t s_sdi;
+
+static void sdi_set_timing(uint32_t hz)
+{
+    /* Keep 256T within the 15-bit RMT duration field. At 100 and 500 kHz
+     * divide the 80 MHz source by 10 and 2 respectively. */
+    const uint32_t res = hz < 1000000U ? 80U * hz : WCH_RMT_RES_HZ;
+    s_sdi.resolution_hz = res;
+    s_sdi.short_low = esp_ceil_div_u32(9U * res, 8U * hz);
+    s_sdi.long_low = esp_ceil_div_u32(7U * res, hz);
+    s_sdi.threshold = esp_ceil_div_u32(4U * res, hz);
+    s_sdi.end_high = esp_ceil_div_u32(20U * res, hz);
+    s_sdi.reset_half = (256ULL * res + hz - 1U) / hz;
+    s_sdi.reset_high_half = esp_ceil_div_u32(18U * res, hz);
+    /* RX starts before TX. Leave time for driver submission at fast rates. */
+    s_sdi.idle_ns = (64000000000ULL + hz - 1U) / hz;
+    if (s_sdi.idle_ns < 40000U) s_sdi.idle_ns = 40000U;
+
+    /* Round cumulative 12T boundaries up once at setup. Fractional ticks
+     * carry across slots instead of making 9 MHz identical to 10 MHz. */
+    const uint32_t whole = 12U * res / hz;
+    const uint32_t remainder = 12U * res % hz;
+    uint32_t carry = hz - 1U;
+    for (unsigned i = 0; i < WCH_SDI_FRAME_SLOTS; ++i) {
+        carry += remainder;
+        s_sdi.slots[i] = whole + (carry >= hz);
+        if (carry >= hz) carry -= hz;
+    }
+}
+
 static bool s_rmt_active;
 static rmt_channel_handle_t s_rmt_tx;
 static rmt_channel_handle_t s_rmt_rx;
@@ -59,6 +99,7 @@ static void sdi_rmt_deinit(void)
     if (s_rmt_copy_enc) { (void)rmt_del_encoder(s_rmt_copy_enc); s_rmt_copy_enc = NULL; }
     (void)gpio_output_disable(ESP_PIN_TMS);
     (void)gpio_od_disable(ESP_PIN_TMS);
+    (void)gpio_pullup_dis(ESP_PIN_TMS);
 }
 
 static bool sdi_rmt_init(void)
@@ -66,17 +107,17 @@ static bool sdi_rmt_init(void)
     if (!s_rmt_rx_sem) s_rmt_rx_sem = xSemaphoreCreateBinary();
     if (!s_rmt_rx_sem) return false;
 
-    (void)gpio_output_disable(ESP_PIN_TMS);
+    esp_fast_gpio_setup_input(ESP_PIN_TMS);
     (void)gpio_set_level(ESP_PIN_TMS, 1);
     (void)gpio_pullup_en(ESP_PIN_TMS);
     (void)gpio_od_enable(ESP_PIN_TMS);
     rmt_tx_channel_config_t tx_cfg = {
         .gpio_num = (gpio_num_t)ESP_PIN_TMS,
         .clk_src = RMT_CLK_SRC_DEFAULT, /* 80 MHz PLL_F80M on ESP32-C6 */
-        .resolution_hz = WCH_RMT_RES_HZ,
+        .resolution_hz = s_sdi.resolution_hz,
         .mem_block_symbols = 48,
         .trans_queue_depth = 2,
-        .flags = {.init_level = 1},
+        .flags = {.invert_out = 1, .init_level = SDI_RELEASE},
     };
     if (rmt_new_tx_channel(&tx_cfg, &s_rmt_tx) != ESP_OK) {
         goto fail;
@@ -85,7 +126,7 @@ static bool sdi_rmt_init(void)
     rmt_rx_channel_config_t rx_cfg = {
         .gpio_num = (gpio_num_t)ESP_PIN_TMS,
         .clk_src = RMT_CLK_SRC_DEFAULT,
-        .resolution_hz = WCH_RMT_RES_HZ,
+        .resolution_hz = s_sdi.resolution_hz,
         .mem_block_symbols = 48,
     };
     if (rmt_new_rx_channel(&rx_cfg, &s_rmt_rx) != ESP_OK) {
@@ -108,12 +149,60 @@ static inline bool wch_active(enum esp_wch_wire wire)
     return s_owner == wire && !probex_transport_protocol_reset_pending();
 }
 
-static bool wch_wait_active(enum esp_wch_wire wire, uint32_t until)
+/* Dedicated GPIO uses CPU-local CSRs on the single-core C6. Reserve
+ * channels through IDF and touch only the assigned bits, including OE. */
+static dedic_gpio_bundle_handle_t s_rv_bundle;
+static uint32_t s_rv_clk, s_rv_out, s_rv_in;
+
+static inline IRAM_ATTR void rvswd_output(bool enable)
 {
-    while ((int32_t)(probex_pal_cycles32_now() - until) < 0) {
-        if (!wch_active(wire)) return false;
-    }
-    return wch_active(wire);
+    if (enable) RV_SET_CSR(CSR_GPIO_OEN_USER, s_rv_out);
+    else RV_CLEAR_CSR(CSR_GPIO_OEN_USER, s_rv_out);
+}
+
+static inline IRAM_ATTR void rvswd_data(bool high)
+{
+    if (high) RV_SET_CSR(CSR_GPIO_OUT_USER, s_rv_out);
+    else RV_CLEAR_CSR(CSR_GPIO_OUT_USER, s_rv_out);
+}
+
+static inline IRAM_ATTR void rvswd_clock(bool high)
+{
+    if (high) RV_SET_CSR(CSR_GPIO_OUT_USER, s_rv_clk);
+    else RV_CLEAR_CSR(CSR_GPIO_OUT_USER, s_rv_clk);
+}
+
+static bool rvswd_init(void)
+{
+    const int pins[] = {ESP_PIN_TCK, ESP_PIN_TMS};
+    const dedic_gpio_bundle_config_t cfg = {
+        .gpio_array = pins, .array_size = 2, .flags = {.in_en = 1, .out_en = 1},
+    };
+    /* Bundle creation enables both outputs. Hold the pads until CLK is high
+     * and DATA is released to avoid a low pulse during mux selection. */
+    esp_fast_gpio_setup_input(ESP_PIN_TMS);
+    esp_fast_gpio_setup_bidir(ESP_PIN_TCK, true, true);
+    if (gpio_hold_en(ESP_PIN_TMS) != ESP_OK) goto fail;
+    if (gpio_hold_en(ESP_PIN_TCK) != ESP_OK) goto release_data;
+    if (dedic_gpio_new_bundle(&cfg, &s_rv_bundle) != ESP_OK) goto release_clock;
+    uint32_t out, in;
+    dedic_gpio_get_out_offset(s_rv_bundle, &out);
+    dedic_gpio_get_in_offset(s_rv_bundle, &in);
+    s_rv_clk = 1U << out;
+    s_rv_out = 2U << out;
+    s_rv_in = 2U << in;
+    rvswd_output(false);
+    rvswd_clock(true);
+    gpio_hold_dis(ESP_PIN_TCK);
+    gpio_hold_dis(ESP_PIN_TMS);
+    return true;
+release_clock:
+    gpio_hold_dis(ESP_PIN_TCK);
+release_data:
+    gpio_hold_dis(ESP_PIN_TMS);
+fail:
+    esp_fast_gpio_output(ESP_PIN_TCK, false);
+    return false;
 }
 
 static probex_status_t wch_start(enum esp_wch_wire wire, uint32_t bit_hz, bool narrow)
@@ -136,24 +225,20 @@ static probex_status_t wch_start(enum esp_wch_wire wire, uint32_t bit_hz, bool n
     s_owner = wire;
     probex_pal_irq_unlock(irq);
 
-    s_sdi_ref_hz = bit_hz;
-    s_ticks = esp_ceil_div_u32(hz, wire == WCH_SDI ? bit_hz : 2U * bit_hz);
-    s_sdi_sample = 5U * s_ticks;
-    s_rvswd_narrow = narrow;
-
     if (wire == WCH_SDI) {
         esp_fast_gpio_setup_input(ESP_PIN_TCK);
-        if (bit_hz >= 1000000U) {
-            if (!sdi_rmt_init()) {
-                s_owner = WCH_PARKED;
-                return PROBER_STATUS_UNAVAILABLE;
-            }
-        } else {
-            esp_fast_gpio_setup_bidir(ESP_PIN_TMS, false, false);
+        sdi_set_timing(bit_hz);
+        if (!sdi_rmt_init()) {
+            s_owner = WCH_PARKED;
+            return PROBER_STATUS_UNAVAILABLE;
         }
     } else {
-        esp_fast_gpio_setup_bidir(ESP_PIN_TMS, false, false);
-        esp_fast_gpio_setup_bidir(ESP_PIN_TCK, true, true);
+        s_rvswd_half = esp_ceil_div_u32(hz, 2U * bit_hz);
+        s_rvswd_narrow = narrow;
+        if (!rvswd_init()) {
+            s_owner = WCH_PARKED;
+            return PROBER_STATUS_UNAVAILABLE;
+        }
     }
     return PROBER_STATUS_OK;
 }
@@ -169,6 +254,11 @@ static void wch_stop(enum esp_wch_wire wire)
     probex_pal_irq_unlock(irq);
 
     if (s_rmt_active) sdi_rmt_deinit();
+    if (s_rv_bundle) {
+        rvswd_output(false);
+        (void)dedic_gpio_del_bundle(s_rv_bundle);
+        s_rv_bundle = NULL;
+    }
     esp_fast_gpio_output(ESP_PIN_TMS, false);
     esp_fast_gpio_output(ESP_PIN_TCK, false);
 #if ESP_PIN_DATA_NOE >= 0
@@ -181,10 +271,6 @@ void esp_wch_emergency_disable(void)
     wch_stop(s_owner);
 }
 
-static inline IRAM_ATTR void sdi_drive_low(void) { esp_fast_gpio_set(ESP_PIN_TMS, false); esp_fast_gpio_output(ESP_PIN_TMS, true); }
-static inline IRAM_ATTR void sdi_release(void) { esp_fast_gpio_output(ESP_PIN_TMS, false); }
-static inline IRAM_ATTR bool sdi_sample_pin(void) { return esp_fast_gpio_get(ESP_PIN_TMS); }
-
 static bool sdi_host_bit(unsigned slot, uint8_t address, bool write, bool bypass, uint32_t payload)
 {
     const unsigned hdr = bypass ? 1U : WCH_SDI_HEADER_SLOTS;
@@ -193,24 +279,18 @@ static bool sdi_host_bit(unsigned slot, uint8_t address, bool write, bool bypass
     return !write || (((payload >> (31U - (slot - hdr))) & 1U) != 0U);
 }
 
-/* Hardware RMT TX+RX SDI transfer (12.5 ns resolution up to 10 MHz) */
 static probex_status_t sdi_exchange_rmt(uint8_t address, uint32_t payload, uint32_t *read, bool bypass)
 {
     const unsigned hdr = bypass ? 1U : WCH_SDI_HEADER_SLOTS;
     const unsigned total_bits = hdr + 32U;
-    uint32_t t = WCH_RMT_RES_HZ / s_sdi_ref_hz;
-    if (t < 4U) t = 4U;
-    const uint16_t low_short = (uint16_t)(t + (t >> 3));
-    const uint16_t low_long  = (uint16_t)(7U * t);
-    const uint16_t slot_ticks = (uint16_t)(12U * t);
-
     rmt_symbol_word_t *tx_syms = s_rmt_tx_syms;
     for (unsigned slot = 0; slot < total_bits; ++slot) {
         const bool short_p = sdi_host_bit(slot, address, !read, bypass, payload);
-        tx_syms[slot].level0 = 0;
-        tx_syms[slot].duration0 = short_p ? low_short : low_long;
-        tx_syms[slot].level1 = 1;
-        tx_syms[slot].duration1 = (slot + 1U == total_bits) ? (uint16_t)(20U * t) : slot_ticks - tx_syms[slot].duration0;
+        const uint16_t low = short_p ? s_sdi.short_low : s_sdi.long_low;
+        tx_syms[slot] = (rmt_symbol_word_t){
+            .level0 = SDI_PULL_LOW, .duration0 = low, .level1 = SDI_RELEASE,
+            .duration1 = (slot + 1U == total_bits) ? s_sdi.end_high : s_sdi.slots[slot] - low,
+        };
     }
 
     if (read) {
@@ -218,14 +298,14 @@ static probex_status_t sdi_exchange_rmt(uint8_t address, uint32_t payload, uint3
         s_rmt_rx_count = 0U;
         rmt_receive_config_t rcfg = {
             .signal_range_min_ns = 30U,
-            .signal_range_max_ns = (uint32_t)((64ULL * t * 1000000000ULL) / WCH_RMT_RES_HZ),
+            .signal_range_max_ns = s_sdi.idle_ns,
         };
         if (rmt_receive(s_rmt_rx, s_rmt_rx_syms, sizeof(s_rmt_rx_syms), &rcfg) != ESP_OK) {
             return PROBER_STATUS_IO_FAULT;
         }
     }
 
-    rmt_transmit_config_t tcfg = {.flags.eot_level = 1};
+    rmt_transmit_config_t tcfg = {.flags.eot_level = SDI_RELEASE};
     if (rmt_transmit(s_rmt_tx, s_rmt_copy_enc, tx_syms, total_bits * sizeof(tx_syms[0]), &tcfg) != ESP_OK ||
         rmt_tx_wait_all_done(s_rmt_tx, 50) != ESP_OK) {
         return PROBER_STATUS_IO_FAULT;
@@ -233,17 +313,31 @@ static probex_status_t sdi_exchange_rmt(uint8_t address, uint32_t payload, uint3
 
     if (read) {
         if (xSemaphoreTake(s_rmt_rx_sem, pdMS_TO_TICKS(50)) != pdTRUE) return PROBER_STATUS_TIMEOUT;
+        const size_t count = s_rmt_rx_count;
+        if (count > sizeof(s_rmt_rx_syms) / sizeof(s_rmt_rx_syms[0])) return PROBER_STATUS_IO_FAULT;
         /* RX may begin with idle high. Consume actual low pulses. */
         unsigned lows = 0;
         uint32_t val = 0;
-        for (size_t i = 0; i < s_rmt_rx_count; ++i) {
+        for (size_t i = 0; i < count; ++i) {
             const rmt_symbol_word_t r = s_rmt_rx_syms[i];
             for (unsigned half = 0; half < 2; ++half) {
                 unsigned dur = half ? r.duration1 : r.duration0;
                 unsigned high = half ? r.level1 : r.level0;
                 if (!dur || high) continue;
-                if (lows >= total_bits || dur >= slot_ticks) return PROBER_STATUS_IO_FAULT;
-                if (lows++ >= hdr) val = (val << 1) | (dur < 4U*t);
+                if (lows >= total_bits || dur >= s_sdi.slots[lows]) return PROBER_STATUS_IO_FAULT;
+                const bool bit = dur < s_sdi.threshold;
+                /* A slow pull-up can turn every short pulse into a zero.
+                 * Verify the known request before accepting any reply. */
+                if (lows < hdr) {
+                    if (bit != sdi_host_bit(lows, address, false, bypass, 0U)) return PROBER_STATUS_IO_FAULT;
+                    /* BYPASS has only a long header pulse. Reject a rise
+                     * delay that would stretch a short pulse past 4T. */
+                    if (bypass && dur + s_sdi.short_low >= (unsigned)s_sdi.long_low + s_sdi.threshold)
+                        return PROBER_STATUS_IO_FAULT;
+                } else {
+                    val = (val << 1) | bit;
+                }
+                ++lows;
             }
         }
         if (lows != total_bits) return PROBER_STATUS_IO_FAULT;
@@ -252,69 +346,14 @@ static probex_status_t sdi_exchange_rmt(uint8_t address, uint32_t payload, uint3
     return PROBER_STATUS_OK;
 }
 
-static IRAM_ATTR probex_status_t sdi_exchange_gpio(uint8_t address, uint32_t payload,
-                                                   uint32_t *read, bool bypass)
-{
-    probex_transport_poll_during_transfer();
-    const unsigned hdr = bypass ? 1U : WCH_SDI_HEADER_SLOTS;
-    const uint32_t t = s_ticks;
-    uint32_t value = 0U;
-    probex_status_t status = PROBER_STATUS_OK;
-    uint32_t irq = probex_pal_irq_lock();
-    if (!wch_active(WCH_SDI) || !sdi_sample_pin()) {
-        probex_pal_irq_unlock(irq);
-        return wch_active(WCH_SDI) ? PROBER_STATUS_IO_FAULT : PROBER_STATUS_CANCELLED;
-    }
-    uint32_t edge = probex_pal_cycles32_now() + t;
-    for (unsigned slot = 0; slot < hdr + 32U; ++slot) {
-        if (!wch_active(WCH_SDI)) { status = PROBER_STATUS_CANCELLED; break; }
-        const bool receiving = read && (slot >= hdr);
-        const bool short_p = sdi_host_bit(slot, address, !read, bypass, payload);
-        esp_delay_cycles_until(edge);
-        sdi_drive_low();
-        const uint32_t fall = probex_pal_cycles32_now();
-        esp_delay_cycles_until(fall + (short_p ? (t + t / 8U) : (7U * t)));
-        sdi_release();
-        const uint32_t timeout = fall + 64U * t;
-        uint32_t earliest = fall + 5U * t + t / 2U, high_since = 0U;
-        bool sampled = !receiving, high = false;
-        for (;;) {
-            const uint32_t now = probex_pal_cycles32_now();
-            const bool lvl = sdi_sample_pin();
-            if (lvl && !high) high_since = now;
-            high = lvl;
-            if (!sampled && (now - fall >= s_sdi_sample ||
-                             (now - fall >= 5U * t && high && now - high_since >= t))) {
-                value = (value << 1U) | (lvl ? 1U : 0U);
-                sampled = true;
-                earliest = now + t / 2U;
-            }
-            if (sampled && high && (now - high_since >= 2U * t) && (int32_t)(now - earliest) >= 0) {
-                edge = now;
-                break;
-            }
-            if ((int32_t)(now - timeout) >= 0 || !wch_active(WCH_SDI)) {
-                status = wch_active(WCH_SDI) ? PROBER_STATUS_TIMEOUT : PROBER_STATUS_CANCELLED;
-                break;
-            }
-        }
-        if (status != PROBER_STATUS_OK) break;
-    }
-    probex_pal_irq_unlock(irq);
-    if (status == PROBER_STATUS_OK && !wch_wait_active(WCH_SDI, edge + 20U * t)) return PROBER_STATUS_CANCELLED;
-    if (status == PROBER_STATUS_OK && read) *read = value;
-    return status;
-}
-
 static probex_status_t sdi_exchange(uint8_t address, uint32_t payload, uint32_t *read, bool bypass)
 {
+    /* Keep servicing the transport between long sub-MHz frames. */
+    if (s_sdi.resolution_hz < WCH_RMT_RES_HZ) probex_transport_poll_during_transfer();
     if (!wch_active(WCH_SDI)) return PROBER_STATUS_CANCELLED;
-    if (s_rmt_active) {
-        probex_status_t st=sdi_exchange_rmt(address, payload, read, bypass);
-        if (st != PROBER_STATUS_OK) wch_stop(WCH_SDI);
-        return st;
-    }
-    return sdi_exchange_gpio(address, payload, read, bypass);
+    const probex_status_t st = sdi_exchange_rmt(address, payload, read, bypass);
+    if (st != PROBER_STATUS_OK) wch_stop(WCH_SDI);
+    return st;
 }
 
 probex_status_t probex_wch_sdi_start(uint32_t reference_hz)
@@ -328,25 +367,21 @@ void probex_wch_sdi_set_frame_delay(uint32_t delay_us) { (void)delay_us; }
 probex_status_t probex_wch_sdi_reset(void)
 {
     if (!wch_active(WCH_SDI)) return PROBER_STATUS_CANCELLED;
-    if (s_rmt_active) {
-        const uint32_t t = (WCH_RMT_RES_HZ / s_sdi_ref_hz) ? (WCH_RMT_RES_HZ / s_sdi_ref_hz) : 8U;
-        /* Duration fields are 15 bits. Two adjacent low halves give
-         * 512T even at 1 MHz without an extra transition. */
-        s_rmt_tx_syms[0]=(rmt_symbol_word_t){.level0=0,.duration0=256U*t,.level1=0,.duration1=256U*t};
-        s_rmt_tx_syms[1]=(rmt_symbol_word_t){.level0=1,.duration0=18U*t,.level1=1,.duration1=18U*t};
-        rmt_transmit_config_t tcfg = {.flags.eot_level = 1};
-        return (rmt_transmit(s_rmt_tx, s_rmt_copy_enc, s_rmt_tx_syms, 2*sizeof(*s_rmt_tx_syms), &tcfg) == ESP_OK &&
-                rmt_tx_wait_all_done(s_rmt_tx, 50) == ESP_OK)
-                   ? PROBER_STATUS_OK : PROBER_STATUS_IO_FAULT;
+    s_rmt_tx_syms[0] = (rmt_symbol_word_t){
+        .level0 = SDI_PULL_LOW, .duration0 = s_sdi.reset_half,
+        .level1 = SDI_PULL_LOW, .duration1 = s_sdi.reset_half,
+    };
+    s_rmt_tx_syms[1] = (rmt_symbol_word_t){
+        .level0 = SDI_RELEASE, .duration0 = s_sdi.reset_high_half,
+        .level1 = SDI_RELEASE, .duration1 = s_sdi.reset_high_half,
+    };
+    rmt_transmit_config_t cfg = {.flags.eot_level = SDI_RELEASE};
+    if (rmt_transmit(s_rmt_tx, s_rmt_copy_enc, s_rmt_tx_syms, 2 * sizeof(*s_rmt_tx_syms), &cfg) != ESP_OK ||
+        rmt_tx_wait_all_done(s_rmt_tx, 50) != ESP_OK) {
+        wch_stop(WCH_SDI);
+        return PROBER_STATUS_IO_FAULT;
     }
-    const uint32_t irq = probex_pal_irq_lock();
-    sdi_drive_low();
-    const uint32_t release_at = probex_pal_cycles32_now() + 512U * s_ticks;
-    probex_pal_irq_unlock(irq);
-    if (!wch_wait_active(WCH_SDI, release_at)) { wch_stop(WCH_SDI); return PROBER_STATUS_CANCELLED; }
-    sdi_release();
-    const uint32_t released = probex_pal_cycles32_now();
-    return wch_wait_active(WCH_SDI, released + 36U * s_ticks) ? PROBER_STATUS_OK : PROBER_STATUS_CANCELLED;
+    return PROBER_STATUS_OK;
 }
 
 probex_status_t probex_wch_sdi_frame(uint8_t address, uint32_t payload, uint32_t *read, uint32_t *status_data)
@@ -376,55 +411,77 @@ probex_status_t probex_wch_rvswd_start(uint32_t clock_hz, bool narrow_reply)
 }
 void probex_wch_rvswd_stop(void) { wch_stop(WCH_RVSWD); }
 
+/* Schedule both phases against one CPU cycle counter. Count loop overhead
+ * inside the half-period. Rebase after stalls instead of catching up with
+ * a runt pulse. Signed subtraction also handles a counter wrap mid-frame. */
+static inline IRAM_ATTR uint32_t rvswd_edge(uint32_t deadline, uint32_t half)
+{
+    uint32_t now;
+    do {
+        now = esp_cpu_get_cycle_count();
+    } while ((int32_t)(now - deadline) < 0);
+    return now - deadline > half / 4U ? now : deadline;
+}
+
 static IRAM_ATTR probex_status_t rvswd_frame_gpio(const uint8_t *symbols,
-                                                    const uint32_t *write_payload,
-                                                    wch_rvswd_capture_t *capture)
+                                                  const uint32_t *write_payload,
+                                                  wch_rvswd_capture_t *capture)
 {
     const unsigned clocks = WCH_RVSWD_SHORT_FRAME_SLOTS;
     probex_transport_poll_during_transfer();
+    /* Expand MSB-first payload bits before masking interrupts. The final
+     * low bit is the stop clock, followed by a rise of DATA with CLK high. */
+    uint8_t slots[WCH_RVSWD_SHORT_FRAME_SLOTS + 1U];
+    uint32_t tx = write_payload ? *write_payload : 0U;
+    for (unsigned i = 0; i < clocks; ++i) {
+        slots[i] = symbols[i];
+        if (slots[i] == WCH_RVSWD_PAYLOAD_BIT) {
+            slots[i] = (uint8_t)(tx >> 31U);
+            tx <<= 1U;
+        }
+    }
+    slots[clocks] = 0;
     const uint32_t irq = probex_pal_irq_lock();
-    const uint32_t half = s_ticks;
-    const unsigned data_start = WCH_RVSWD_SHORT_TX_DATA_START;
-    const unsigned tail_start = 46U;
-    uint32_t tx = write_payload ? *write_payload : 0U, rx = 0U;
-    uint8_t tail = 0U;
-    if (!wch_active(WCH_RVSWD)) { probex_pal_irq_unlock(irq); return PROBER_STATUS_CANCELLED; }
-    probex_status_t status = PROBER_STATUS_OK;
-    esp_delay_cycles(4U * half);
+    const uint32_t half = s_rvswd_half;
+    const bool narrow = s_rvswd_narrow && !write_payload;
+    uint32_t rx = 0;
+    uint8_t tail = 0;
+    uint32_t edge = esp_cpu_get_cycle_count() + 4U * half;
     for (unsigned slot = 0; slot <= clocks; ++slot) {
-        if (!wch_active(WCH_RVSWD)) { status = PROBER_STATUS_CANCELLED; break; }
-        const uint8_t sym = (slot == clocks) ? 0U : symbols[slot];
-        const bool input = (sym == WCH_RVSWD_RELEASE);
-        if (input) esp_fast_gpio_output(ESP_PIN_TMS, false);
-        const uint32_t begin = probex_pal_cycles32_now();
-        esp_fast_gpio_set(ESP_PIN_TCK, false);
+        if (!wch_active(WCH_RVSWD)) {
+            /* A cancelled first slot may already have lost the bundle. */
+            if (slot != 0U) rvswd_output(false);
+            probex_pal_irq_unlock(irq);
+            return PROBER_STATUS_CANCELLED;
+        }
+        const uint8_t sym = slots[slot];
+        const bool input = sym == WCH_RVSWD_RELEASE;
+        edge = rvswd_edge(edge, half);
+        if (input) rvswd_output(false);
+        rvswd_clock(false);
         if (!input) {
-            bool high = (sym != 0U);
-            if (sym == WCH_RVSWD_PAYLOAD_BIT) { high = (tx & 0x80000000U) != 0U; tx <<= 1U; }
-            esp_fast_gpio_set(ESP_PIN_TMS, high);
-            esp_fast_gpio_output(ESP_PIN_TMS, true);
+            rvswd_data(sym != 0);
+            rvswd_output(true);
         }
-        esp_delay_cycles_until(begin + half);
-        esp_fast_gpio_set(ESP_PIN_TCK, true);
-        const uint32_t high_at = probex_pal_cycles32_now();
-        if (s_rvswd_narrow && !write_payload && slot == 13U) esp_fast_gpio_output(ESP_PIN_TMS, false);
-        if (input && slot >= data_start && slot < 50U) {
-            esp_delay_cycles_until(high_at + half / 3U);
-            const bool high = esp_fast_gpio_get(ESP_PIN_TMS);
-            if (slot >= tail_start) tail = (uint8_t)((tail << 1U) | (high ? 1U : 0U));
-            else rx = (rx << 1U) | (high ? 1U : 0U);
+
+        edge = rvswd_edge(edge + half, half);
+        rvswd_clock(true);
+        if (narrow && slot == 13U) rvswd_output(false);
+        if (input && slot >= WCH_RVSWD_SHORT_TX_DATA_START && slot < 50U) {
+            (void)rvswd_edge(edge + half / 3U, half);
+            const bool high = (dedic_gpio_cpu_ll_read_in() & s_rv_in) != 0U;
+            if (slot >= 46U) tail = (uint8_t)((tail << 1) | high);
+            else rx = (rx << 1) | high;
         }
-        esp_delay_cycles_until(high_at + half);
+        edge += half;
     }
-    if (wch_active(WCH_RVSWD) && status == PROBER_STATUS_OK) {
-        esp_fast_gpio_set(ESP_PIN_TMS, true);
-        esp_fast_gpio_output(ESP_PIN_TMS, true);
-        esp_delay_cycles(half);
-        esp_fast_gpio_output(ESP_PIN_TMS, false);
-    }
+    (void)rvswd_edge(edge, half);
+    rvswd_data(true);
+    esp_delay_cycles(half);
+    rvswd_output(false);
     probex_pal_irq_unlock(irq);
-    if (status == PROBER_STATUS_OK) *capture = (wch_rvswd_capture_t){.payload = rx, .tail = (uint8_t)(tail << 4U)};
-    return status;
+    *capture = (wch_rvswd_capture_t){.payload = rx, .tail = (uint8_t)(tail << 4U)};
+    return PROBER_STATUS_OK;
 }
 
 probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bool stop,
@@ -434,13 +491,19 @@ probex_status_t probex_wch_rvswd_run(const uint8_t *symbols, unsigned clocks, bo
         if (write_payload || capture || clocks == 0U) return PROBER_STATUS_INVALID_ARGUMENT;
         const uint32_t irq = probex_pal_irq_lock();
         if (!wch_active(WCH_RVSWD)) { probex_pal_irq_unlock(irq); return PROBER_STATUS_CANCELLED; }
-        esp_fast_gpio_set(ESP_PIN_TMS, true);
-        esp_fast_gpio_output(ESP_PIN_TMS, true);
+        rvswd_data(true);
+        rvswd_output(true);
+        const uint32_t half = s_rvswd_half;
+        uint32_t edge = esp_cpu_get_cycle_count();
         for (unsigned i = 0; i < clocks; ++i) {
-            esp_fast_gpio_set(ESP_PIN_TCK, false); esp_delay_cycles(s_ticks);
-            esp_fast_gpio_set(ESP_PIN_TCK, true);  esp_delay_cycles(s_ticks);
+            edge = rvswd_edge(edge, half);
+            rvswd_clock(false);
+            edge = rvswd_edge(edge + half, half);
+            rvswd_clock(true);
+            edge += half;
         }
-        esp_fast_gpio_output(ESP_PIN_TMS, false);
+        (void)rvswd_edge(edge, half);
+        rvswd_output(false);
         probex_pal_irq_unlock(irq);
         return PROBER_STATUS_OK;
     }

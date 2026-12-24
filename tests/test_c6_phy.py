@@ -103,6 +103,7 @@ WIRE = "".join(function("esp_parlio_wire.h", name) for name in
 WCH = r"""
 #define WCH_RMT_RES_HZ 80000000U
 #define WCH_SDI_HEADER_SLOTS 9
+#define WCH_SDI_FRAME_SLOTS 41
 #define PROBER_STATUS_OK 0
 #define PROBER_STATUS_TIMEOUT 1
 #define PROBER_STATUS_IO_FAULT 2
@@ -115,40 +116,55 @@ typedef struct {uint16_t duration0:15; uint16_t level0:1;
                 uint16_t duration1:15; uint16_t level1:1;} rmt_symbol_word_t;
 typedef struct {unsigned signal_range_min_ns,signal_range_max_ns;} rmt_receive_config_t;
 typedef struct {struct {unsigned eot_level;} flags;} rmt_transmit_config_t;
-static unsigned s_sdi_ref_hz, s_rmt_rx_count,tref,hdr,reset_pulses;
+static unsigned esp_ceil_div_u32(unsigned a,unsigned b){return a/b+(a%b!=0);}
+ /* SDI_TIMING */
+static unsigned rate,s_rmt_rx_count,hdr,reset_pulses;
 static const uint32_t answer=0x53c879a1;
-static bool lead,lose,armed,s_rmt_active=true;
+static bool lead,lose,armed,slow;
 static int s_rmt_rx_sem,s_rmt_tx,s_rmt_rx,s_rmt_copy_enc;
-static uint32_t s_ticks;
+
 static rmt_symbol_word_t s_rmt_rx_syms[48],s_rmt_tx_syms[42];
 static bool wch_active(int w){(void)w;return true;}
-static unsigned probex_pal_irq_lock(void){return 0;}
-static void sdi_drive_low(void){} static void sdi_release(void){}
-static unsigned probex_pal_cycles32_now(void){return 0;}
-static void probex_pal_irq_unlock(unsigned irq){(void)irq;}
-static bool wch_wait_active(int w,unsigned d){(void)w;(void)d;return true;}
 static void wch_stop(int w){(void)w;}
 static int xSemaphoreTake(int sem,int delay){(void)sem;(void)delay;return 1;}
-static int rmt_receive(int h,void *b,size_t n,void *cfg){
- (void)h;(void)b;(void)n;(void)cfg;armed=true;return 0;
+static int rmt_receive(int h,void *b,size_t n,rmt_receive_config_t *cfg){
+ (void)h;(void)b;(void)n;armed=true;
+ assert(cfg->signal_range_max_ns>=40000);
+ assert((uint64_t)cfg->signal_range_max_ns*s_sdi.resolution_hz/1000000000<=32767);
+ return 0;
 }
 static int rmt_tx_wait_all_done(int h,int n){(void)h;(void)n;return 0;}
 static int rmt_transmit(int h,int enc, const rmt_symbol_word_t *tx,size_t bytes,const rmt_transmit_config_t *cfg){
- (void)h;(void)enc;assert(cfg->flags.eot_level==1);size_t n=bytes/sizeof(tx[0]);
- if(n==2){assert(!tx[0].level0&&!tx[0].level1&&tx[1].level0&&tx[1].level1);
-   assert((unsigned)(tx[0].duration0+tx[0].duration1)==512U*tref);
-   assert((unsigned)(tx[1].duration0+tx[1].duration1)==36U*tref);
+ (void)h;(void)enc;assert(cfg->flags.eot_level==0);size_t n=bytes/sizeof(tx[0]);
+ const uint64_t res=s_sdi.resolution_hz;
+ if(n==2){assert(tx[0].level0&&tx[0].level1&&!tx[1].level0&&!tx[1].level1);
+   uint64_t low=(uint64_t)(tx[0].duration0+tx[0].duration1)*rate;
+   uint64_t high=(uint64_t)(tx[1].duration0+tx[1].duration1)*rate;
+   assert(low>=512*res && low<512*res+2*rate);
+   assert(high>=36*res && high<36*res+2*rate);
    reset_pulses++;return 0;}
  assert(n==hdr+32);
  unsigned halves=0;memset(s_rmt_rx_syms,0,sizeof(s_rmt_rx_syms));
  #define APPEND(v,t) do {unsigned j=halves++; if(j&1){s_rmt_rx_syms[j/2].level1=(v);s_rmt_rx_syms[j/2].duration1=(t);}else{s_rmt_rx_syms[j/2].level0=(v);s_rmt_rx_syms[j/2].duration0=(t);}}while(0)
  if(lead)APPEND(1,20);
+ uint64_t elapsed=0;
+ uint64_t header=hdr==1?0:0x100U|(37U<<1)|!armed;
+ uint64_t expected=(header<<32)|(armed?UINT32_MAX:answer);
  for(size_t i=0;i<n;i++){
-   assert(!tx[i].level0 && tx[i].level1);
+   assert(tx[i].level0 && !tx[i].level1);
    unsigned len=tx[i].duration0;
    unsigned slot=len+tx[i].duration1;
-   if(armed && i>=hdr && !(answer>>(31-(i-hdr))&1)) len=7*tref;
-   assert(slot>=len+2*tref);
+   bool short_p=(expected>>(n-i-1))&1;
+   uint64_t nominal=short_p?9*res:56*res;
+   assert(8ULL*rate*len>=nominal && 8ULL*rate*len<nominal+8*rate);
+   elapsed+=slot;
+   if(i+1<n){
+     uint64_t ideal=(i+1)*12*res;
+     assert(elapsed*rate>=ideal && elapsed*rate<ideal+rate);
+   }else assert(tx[i].duration1*rate>=20*res);
+   if(armed && i>=hdr && !(answer>>(31-(i-hdr))&1))len=s_sdi.long_low;
+   if(slow)len+=s_sdi.threshold-s_sdi.short_low;
+   assert(slot>len);
    if(lose && i==hdr) continue;
    APPEND(0,len); APPEND(1,slot-len);
  }
@@ -179,21 +195,30 @@ int main(void){
  assert(esp_parlio_wire_xfer(&w,16384,true,0) && edges==16384 && !gpio_edges && dmas==32);
  cancel_after_dma=true;edges=dmas=0;assert(!esp_parlio_wire_xfer(&w,513,false,0) && edges==512 && dmas==1);cancel_after_dma=false;
  bad_rx=true;edges=0;assert(!esp_parlio_wire_xfer(&w,40,true,0) && edges==40 && stops==1);
- for(unsigned f=1;f<=10;f++){
-  s_sdi_ref_hz=f*1000000U;tref=WCH_RMT_RES_HZ/s_sdi_ref_hz;
+ for(unsigned f=0;f<12;f++){
+  rate=f==0?100000U:f==1?500000U:(f-1)*1000000U;
+  sdi_set_timing(rate);
+  assert(s_sdi.resolution_hz==(rate<1000000?rate*80:80000000));
   assert(probex_wch_sdi_reset()==0);
   for(unsigned by=0;by<=1;by++)for(unsigned l=0;l<2;l++){
    hdr=by?1:9;lead=l;uint32_t v=0;
+   assert(!sdi_exchange_rmt(37,answer,NULL,by));
    assert(!sdi_exchange_rmt(37,0,&v,by)&&v==answer);
+   slow=true;v=123;
+   assert(sdi_exchange_rmt(37,0,&v,by)==PROBER_STATUS_IO_FAULT && v==123);
+   slow=false;
   }
  }
- assert(reset_pulses==10);
+ assert(reset_pulses==12);
  lose=true;uint32_t v=123;assert(sdi_exchange_rmt(0,0,&v,true)!=0 && v==123);
- puts("C6 PHY: JTAG exact edges, GPIO/DMA transitions, RX failure, SDI reset/response at 1..10 MHz passed");
+ puts("C6 PHY: JTAG exact edges, GPIO/DMA transitions, RX failure, SDI reset, fractional slots and RX at all 12 rates passed");
 }
 """
 if __name__ == "__main__":
     wch = "esp_wch.c"
+    code = (BOARD / wch).read_text()
+    timing = code[code.index("enum { SDI_PULL_LOW"):code.index("static bool s_rmt_active")]
+    WCH = WCH.replace("/* SDI_TIMING */", timing)
     unit = (PREFIX + WIRE +
             WCH + function(wch,"sdi_host_bit") + function(wch,"sdi_exchange_rmt") +
             function(wch,"probex_wch_sdi_reset") + TEST)

@@ -118,7 +118,7 @@ menu "ProbeX ESP Configuration"
                 ESP32-C6: GPIO 7 is native FSPID (IO_MUX). Pairing CLK=GPIO6 and
                 SWDIO=GPIO7 puts both 2-wire signals on native IO_MUX for clean
                 20 MHz SPI2 3-wire SWD. Four-wire JTAG uses PARLIO TX data[1]
-                for TMS. cJTAG uses GPIO and WCH SDI uses 80 MHz-tick RMT.
+                for TMS. cJTAG uses GPIO. SDI uses open-drain RMT and RVSWD uses dedicated GPIO.
 
         config PROBEX_PIN_TDI
             int "TDI / SPI_CS# GPIO"
