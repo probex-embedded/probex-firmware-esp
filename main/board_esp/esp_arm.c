@@ -23,6 +23,15 @@
 #endif
 #if CONFIG_PROBEX_SWD_DEDIC_READ
 #include "esp_swd_dedic.h"
+static bool s_dap_batch, s_dap_pads;
+
+static inline void dap_release_pads(void)
+{
+    if (s_dap_pads) {
+        swd_dedic_end();
+        s_dap_pads = false;
+    }
+}
 #endif
 
 enum {
@@ -138,6 +147,10 @@ void esp_arm_park(void)
 
     if (prev == ESP_ARM_NONE) return;
     if (s_spi_swd_active) {
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+        dap_release_pads();
+        s_dap_batch = false;
+#endif
         spi_swd_deinit();
 #if CONFIG_PROBEX_SWD_DEDIC_READ
         swd_dedic_release();
@@ -242,6 +255,9 @@ void probex_swd_stop(void) { esp_arm_park(); }
 IRAM_ATTR bool probex_swd_sequence(unsigned bits, bool drive, uint64_t tx, uint64_t *rx)
 {
     if (s_link != ESP_ARM_SWD || !bits || bits > 64U || probex_transport_protocol_reset_pending()) return false;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    dap_release_pads();
+#endif
     if (s_spi_swd_active) {
 #if CONFIG_PROBEX_SWD_SPI_FAST
         if (s_swd_spi_fault) return false;
@@ -367,11 +383,34 @@ IRAM_ATTR bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
     return true;
 }
 
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+void probex_swd_batch_enable(void)
+{
+    s_dap_batch = s_spi_swd_active && s_link == ESP_ARM_SWD;
+}
+#endif
+
 IRAM_ATTR bool probex_swd_exchange(uint8_t request, uint32_t *data, uint8_t *ack)
 {
     if (s_link != ESP_ARM_SWD || !ack) return false;
     uint32_t ignored = 0;
     *ack = SWD_NO_ACK;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* ORUNDETECT needs a data phase even on WAIT/FAULT. Leave that case
+     * and all writes on SPI2. Never retry after a request has been issued. */
+    if (s_dap_batch && (request & SWD_REQ_READ) && !(request & SWD_REQ_ORUN) &&
+        !s_swd_spi_fault && (s_dap_pads || swd_dedic_begin())) {
+        s_dap_pads = true;
+        const uint32_t bits = request & 15U;
+        const uint32_t header = 0x81U | (bits << 1U) | (__builtin_parity(bits) << 5U);
+        const bool ok = swd_dedic_dap_read(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                           data ? data : &ignored, header, s_dedic.output_bit, ack);
+        if (!ok)
+            dap_release_pads();
+        return ok || *ack == SWD_ACK_WAIT || *ack == SWD_ACK_FAULT;
+    }
+    dap_release_pads();
+#endif
     return swd_wire_packet(s_half, request, data ? data : &ignored, ack, 2U, false);
 }
 

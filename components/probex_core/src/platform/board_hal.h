@@ -463,6 +463,8 @@ bool probex_swd_start(uint32_t hz);
  * @return true if the wire was acquired in its initial raw-sequence state.
  */
 bool probex_swd_start_sequence(uint32_t hz);
+/** Enable accelerated reads for this SWD batch until the wire is parked. */
+void probex_swd_batch_enable(void);
 /** Acquire SWD pads for static SWJ_PINS control without routing a clock peripheral. */
 bool probex_board_swd_pins_acquire(void);
 /** Release the currently acquired SWD wire. */

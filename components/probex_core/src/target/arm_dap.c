@@ -346,11 +346,13 @@ static bool batch_apv2_select(batch_access_t *access, uint64_t address)
     return batch_write(access, DP_SELECT_W, (uint32_t)address & ~15U);
 }
 
-probex_status_t arm_dap_batch_apv2(bool jtag, bool read, uint64_t address, uint32_t *value, uint8_t *ack)
+probex_status_t arm_dap_batch_apv2(bool jtag, bool read, bool selected, uint64_t address, uint32_t *value, uint8_t *ack)
 {
     batch_access_t access = {.jtag = jtag};
     const uint8_t request = (read ? 3U : 1U) | (address & 0x0cU);
-    const bool success = batch_apv2_select(&access, address) && batch_read_swd_timing(&access) &&
+    const bool reuse = selected && read && !jtag;
+    const bool success = (reuse || batch_apv2_select(&access, address)) &&
+        batch_read_swd_timing(&access) &&
         batch_word(&access, request, value) &&
         batch_complete_ap(&access, value) && batch_check_status(&access);
     *ack = access.ack;

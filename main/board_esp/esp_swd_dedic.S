@@ -111,7 +111,7 @@
     xor  t2, t1, s1
     .endm
 
-    .macro burst name, write
+    .macro burst name, write, dap=0
     .section .iram1.\name,"ax",@progbits
     .balign 4
     .global \name
@@ -121,7 +121,16 @@
      * s3 is the byte buffer, s4 the remaining word count.
      * s5 holds only the previous MIE bit; s6 counts words in this group. */
 \name:
-    .if \write
+    .if \dap
+    /* One generic AP/DP read. a4=encoded header, a5=output bit, a6=ACK. */
+    addi sp, sp, -48
+    sw s7, 32(sp)
+    sw s8, 36(sp)
+    sw a4, 40(sp)
+    mv s7, a5
+    mv s8, a6
+    li a4, 1
+    .elseif \write
     addi sp, sp, -48
     sw s7, 32(sp)
     mv s7, a5                 /* Output bit may differ from input bit. */
@@ -154,7 +163,15 @@
     beqz a0, .Lfail\@
 
 .Lword\@:
-    .if \write
+    .if \dap
+    lw a0, 40(sp)
+    sll t1, a0, s7
+    and t1, t1, s1
+    xor t2, t1, s1
+    .rept 8
+    write_bit
+    .endr
+    .elseif \write
     andi t0, s3, 3
     bnez t0, .Lunaligned\@
     lw a0, 0(s3)
@@ -203,6 +220,10 @@
     nop
     nop
     read_ack .Lbad_ack\@
+    .if \dap
+    li a0, 1
+    sb a0, 0(s8)             /* Keep ACK OK even if parity fails. */
+    .endif
     .if \write
     /* ACK OK only. Leave SWDIO released for the second turnaround. */
     csrc SWD_OUT, s0
@@ -284,6 +305,20 @@
     j .Lreturn\@
 
 .Lbad_ack\@:
+    .if \dap
+    /* Report all three bits, including invalid target responses. */
+    and a0, t5, t4
+    and a1, t6, t4
+    and a2, a5, t4
+    srl a0, a0, s2
+    srl a1, a1, s2
+    srl a2, a2, s2
+    slli a1, a1, 1
+    slli a2, a2, 2
+    or a0, a0, a1
+    or a0, a0, a2
+    sb a0, 0(s8)
+    .endif
     /* WAIT (010) and FAULT (100) both have bit 0 clear and bits 1/2
      * different. Other responses must leave the host driver released. */
     and  t5, t5, t4
@@ -320,7 +355,10 @@
     lw s1, 20(sp)
     lw s0, 24(sp)
     lw ra, 28(sp)
-    .if \write
+    .if \dap
+    lw s8, 36(sp)
+    .endif
+    .if \write + \dap
     lw s7, 32(sp)
     addi sp, sp, 48
     .else
@@ -331,6 +369,7 @@
     .endm
 
     burst swd_dedic_read_burst, 0
+    burst swd_dedic_dap_read, 0, 1
 #if CONFIG_PROBEX_SWD_DEDIC_WRITE
     burst swd_dedic_write_burst, 1
 #endif
