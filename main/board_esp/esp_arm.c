@@ -18,6 +18,10 @@
 
 #include <string.h>
 
+#if CONFIG_PROBEX_SWD_SPI_FAST
+#include "esp_swd_spi.h"
+#endif
+
 enum {
     SWJ_CLOCK = 1U << 0,
     SWJ_MODE = 1U << 1,
@@ -109,6 +113,10 @@ static bool spi_swd_init(uint32_t hz)
         (void)spi_bus_free(SPI2_HOST);
         return false;
     }
+#if CONFIG_PROBEX_SWD_SPI_FAST
+    s_swd_spi_fault = false;
+    s_swd_spi_timeout = probex_pal_cycles_hz() / 100U;
+#endif
     s_spi_bus_acquired = true;
     s_spi_swd_active = true;
     return true;
@@ -224,6 +232,10 @@ IRAM_ATTR bool probex_swd_sequence(unsigned bits, bool drive, uint64_t tx, uint6
 {
     if (s_link != ESP_ARM_SWD || !bits || bits > 64U || probex_transport_protocol_reset_pending()) return false;
     if (s_spi_swd_active) {
+#if CONFIG_PROBEX_SWD_SPI_FAST
+        if (s_swd_spi_fault) return false;
+        if (!drive || (bits & 7U) != 1U) return swd_spi_phase(bits, drive, tx, rx);
+#endif
         if (drive) {
             if ((bits & 7U) == 1U) {
                 /* C6 SPI rejects a one-bit data remainder. Shift that first bit
@@ -313,6 +325,9 @@ IRAM_ATTR bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
 #if CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK
     if (s_spi_swd_active) {
         if (s_link != ESP_ARM_SWD || probex_transport_protocol_reset_pending()) return false;
+#if CONFIG_PROBEX_SWD_SPI_FAST
+        if (!swd_spi_request(tx_bits, tx, rx_bits, capture)) return false;
+#else
         /* C6 half-duplex supports a command followed by RX. */
         spi_transaction_ext_t t = {
             .base = {
@@ -325,6 +340,7 @@ IRAM_ATTR bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
         /* The request may already be on the wire. Never replay it on error. */
         if (spi_device_polling_transmit(s_swd_dev, &t.base) != ESP_OK) return false;
         *capture = t.base.rx_data[0];
+#endif
     } else
 #endif
     {

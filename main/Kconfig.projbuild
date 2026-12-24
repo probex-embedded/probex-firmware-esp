@@ -33,6 +33,16 @@ menu "ProbeX ESP Configuration"
             turnaround and ACK immediately afterwards. Disable to compare
             against separate transfers on hardware. GPIO SWD is unchanged.
 
+    config PROBEX_SWD_SPI_FAST
+        bool "Use the SPI2 FIFO directly for SWD"
+        depends on IDF_TARGET_ESP32C6
+        default y
+        help
+            Keep the SPI master driver responsible for the bus, pins and clock.
+            Launch SWD phases on the acquired SPI2 host without building an
+            IDF transaction for every short transfer. Disable to compare
+            against the polling driver.
+
     config PROBEX_TWOWIRE_SPI
         bool "Use SPI2 for cJTAG OScan1 and WCH RVSWD"
         depends on IDF_TARGET_ESP32C6

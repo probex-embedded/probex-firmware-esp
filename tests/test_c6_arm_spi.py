@@ -175,6 +175,50 @@ static void swd_gpio_set(int pin,bool high){
 #define esp_fast_gpio_output(pin,en) do{if((pin)==ESP_PIN_TMS)gpio_drive=(en);}while(0)
 #define esp_fast_gpio_get(pin) ((pin)==ESP_PIN_TCK ? swclk_idle_high : ((gpio_in>>gpio_bits)&1U))
 #define esp_fast_gpio_set swd_gpio_set
+#if CONFIG_PROBEX_SWD_SPI_FAST
+/* The mock only advances the hardware when the deadline is sampled.
+ * Route the resulting FIFO image through the same wire assertions. */
+typedef union { uint32_t val; struct { unsigned update:1,usr:1; }; } spi_cmd_reg_t;
+typedef union { uint32_t val; struct { unsigned sio:1,usr_command:1,usr_mosi:1,usr_miso:1; }; } spi_user_reg_t;
+typedef union { uint32_t val; struct { unsigned usr_command_bitlen:4,usr_command_value:16,mst_rempty_err_end_en:1; }; } spi_user2_reg_t;
+typedef struct {
+ volatile spi_cmd_reg_t cmd;
+ spi_user_reg_t user;
+ spi_user2_reg_t user2;
+ struct {uint32_t val;} ms_dlen;
+ struct {uint32_t buf;} data_buf[2];
+} spi_dev_t;
+static spi_dev_t mock_spi;
+#define SPI_LL_GET_HW(host) (&mock_spi)
+static bool stuck, update_stuck;
+static uint32_t esp_cpu_get_cycle_count(void){
+ static uint32_t ticks;
+ ticks+=400000;
+ if(mock_spi.cmd.update && !update_stuck) mock_spi.cmd.val=0;
+ if(mock_spi.cmd.usr && !stuck){
+   unsigned bits=mock_spi.ms_dlen.val+1;
+   assert(mock_spi.user.sio && (mock_spi.user.usr_mosi != mock_spi.user.usr_miso) && bits<=64);
+   spi_transaction_ext_t t={0};
+   if(mock_spi.user.usr_command){
+     assert(mock_spi.user.usr_miso);
+     t.command_bits=mock_spi.user2.usr_command_bitlen+1;
+     t.base.flags=SPI_TRANS_VARIABLE_CMD|SPI_TRANS_USE_RXDATA;
+     t.base.cmd=mock_spi.user2.usr_command_value;
+     t.base.rxlength=bits;
+   }else if(mock_spi.user.usr_miso){
+     t.base.rx_buffer=mock_spi.data_buf;
+     t.base.rxlength=bits;
+   }else{
+     t.base.tx_buffer=mock_spi.data_buf;
+     t.base.length=bits;
+   }
+   stuck=spi_device_polling_transmit(&devs[dev_count-1],&t.base)!=ESP_OK;
+   if(mock_spi.user.usr_command)memcpy(mock_spi.data_buf,t.base.rx_data,4);
+   if(!stuck)mock_spi.cmd.val=0;
+ }
+ return ticks;
+}
+#endif
 #include "esp_arm.c"
 #undef esp_fast_gpio_set
 #undef esp_fast_gpio_output
@@ -185,6 +229,9 @@ static void swd_gpio_set(int pin,bool high){
 
 enum { request_transfers=2-CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK };
 static void reset_swd(uint8_t ack){
+#if CONFIG_PROBEX_SWD_SPI_FAST
+ mock_spi.cmd.val=0;stuck=update_stuck=s_swd_spi_fault=false;
+#endif
  phase_count=swd_transfers=0;fail_phase=cancel_after=-1;cancel=false;
  memset(phase_data,0,sizeof phase_data);
  phase_data[1]=ack;
@@ -318,6 +365,18 @@ static void check_swd(void){
  for(unsigned bits=1;bits<64;bits+=8){reset_swd(0);assert(probex_swd_sequence(bits,true,0xfedcba9876543211ULL,NULL));
  assert(phase_len[0]==bits && ((mosi[0]^0xfedcba9876543211ULL)&((1ULL<<bits)-1))==0);}
  check_swd_errors();check_swd_burst();
+#if CONFIG_PROBEX_SWD_SPI_FAST
+ /* An UPDATE timeout emits no clocks. A USR timeout must not replay. */
+ for(unsigned update=0;update<=1;update++){
+   reset_swd(1);update_stuck=update;fail_phase=0;
+   uint8_t ack=0;uint32_t word=0;
+   assert(!probex_swd_exchange(2,&word,&ack) && s_swd_spi_fault);
+   assert(!probex_swd_exchange(2,&word,&ack));
+   assert(!probex_swd_sequence(8,true,255,NULL));
+   assert(swd_transfers==(int)!update);
+ }
+ reset_swd(1);
+#endif
  probex_swd_stop();assert(lock_count==0);dev_count=0;
  /* A raw SWJ select followed immediately by a DP read at the SPI threshold. */
  uint8_t a;uint32_t v=0;
@@ -377,20 +436,21 @@ class C6ArmSpi(unittest.TestCase):
     def test_wire(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            for f in (BOARD/"esp_arm.c", BOARD/"esp_spi.c", CORE/"swd_wire.c", CORE/"swd_wire.h"):
+            for f in (BOARD/"esp_arm.c", BOARD/"esp_swd_spi.h", BOARD/"esp_spi.c", CORE/"swd_wire.c", CORE/"swd_wire.h"):
                 shutil.copy(f, root/f.name)
-            for f in ("esp_arm.c", "esp_spi.c", "swd_wire.c"):
+            for f in ("esp_arm.c", "esp_swd_spi.h", "esp_spi.c", "swd_wire.c"):
                 for include in re.findall(r'^#include "([^"]+)"', (root/f).read_text(), re.M):
                     path = root/include
                     if not path.exists():
                         path.parent.mkdir(exist_ok=True, parents=True)
                         path.touch()
             (root/"main.c").write_text(MOCK+'\n#include "swd_wire.c"\n'+CASES)
-            for combine in (0, 1):
-                with self.subTest(combine=combine):
+            for combine, fast in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                with self.subTest(combine=combine, fast=fast):
                     subprocess.run(["cc","-std=c11","-O2","-Werror=implicit-function-declaration",
                                     "-fsanitize=undefined","-fno-sanitize-recover=undefined",
                                     f"-DCONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK={combine}",
+                                    f"-DCONFIG_PROBEX_SWD_SPI_FAST={fast}",
                                     "main.c","-o","test"], cwd=root, check=True)
                     subprocess.run(["./test"], cwd=root, check=True)
 
