@@ -27,6 +27,7 @@ probex-firmware-esp/
 │       ├── esp_cjtag.c             # IEEE 1149.7 OScan1 cJTAG (direct GPIO)
 │       ├── esp_wch.c               # WCH SDI (RMT 80 MHz) + RVSWD (direct GPIO)
 │       └── esp_spi.c               # Hardware SPI2 + GDMA x1/x2 (tunnel 0x11)
+├── tools/swd_diag.py               # Read C6 SWD diagnostic counters
 └── tools/ble_provision.py          # Desktop BLE Wi-Fi provisioning helper
 ```
 
@@ -54,6 +55,7 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
 | `PROBEX_SWD_SPI_FAST` | `y` | Use the SPI2 FIFO directly. Disable to run ESP-IDF polling transactions. |
+| `PROBEX_SWD_DIAGNOSTICS` | `n` | Keep SWD ACK counters and the first error in RAM for bench tests. |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
 | `PROBEX_BLE_POP_CUSTOM` | `""` | Custom PoP (empty derives `px-xxxxxx` from MAC) |
 | `PROBEX_FREE_BLE_AFTER_PROV` | `y` | Release BLE memory after Wi-Fi provisioning |
@@ -88,11 +90,21 @@ On C6 SPI2 the first three received bits are ACK. On reads the fourth bit is D0.
 
 Run `python3 tests/test_c6_arm_spi.py` to test combined and split transfers, WAIT, FAULT and parity errors. With an OK response and two trailing idle clocks, combining drops reads from four SPI submissions to three and writes from three to two. Both take 48 wire clocks without a leading idle. Earlier C6 v0.1 captures with a DSLogic U3Pro16 at 500 MS/s and 1 GS/s verified all 13 clock rates, header bit order and turnaround clock counts.
 
+### SWD diagnostics on ESP32-C6
+
+Enable `CONFIG_PROBEX_SWD_DIAGNOSTICS` for an instrumented build. With the debug client disconnected, run `python3 tools/swd_diag.py HOST --clear` before a test and `python3 tools/swd_diag.py HOST` after it. The tool opens a V2 control session without sending SWD commands. The private control command 0x72 accepts `SWD1` followed by one byte (0 to read, 1 to read then clear). The 27 little-endian 32-bit words follow `swd_diag_report_t`. State lasts until clear or reboot. Counters wrap at 32 bits. Recording adds overhead.
+
+Each sampled ACK has a counter, including OK, WAIT, FAULT and invalid values. ACK 7 is a sampled 111. A failure before sampling uses first_ack 8. Parity errors also count as ACK OK. The first event is latched across frames. Values of `first_kind` are 0 (none), 1 (non-OK ACK), 2 (parity), 3 (request failed), 4 (later phase failed) and 5 (sticky bits seen in a completed memory status read). A failed transfer may prevent that status read. No extra SWD transfers are issued to collect diagnostics.
+
+For native memory reads, `address` is the frame base, `span` the current TAR base and `drw` the one-based DRW request number within that span. An AP read returns the preceding result, so the faulting request may be reporting an earlier access. The last two fields measure CPU cycles between packet starts and from the current start to first error detection. No target payload is retained.
+
 ### Native RP2350 SWD
 
 Only a DPIDR probe with no response (ACK 7) tries Dormant-to-SWD once. Native SWD memory commands map AP indices 0 and 1 to the RP2350 APv2 components at `0x2000` and `0x4000` after verifying DPIDR, TARGETID and AP IDR. The AHB5-AP uses secure transfers only when SDeviceEn permits them. The probe restores CSW when it closes the batch. Other ADIv6 layouts require explicit APv2 addresses through DAP batches.
 
 Run `python3 tests/test_c6_arm_memory.py` for selection, address banking, CSW restoration and ADIv5 regression cases. The RP2350 hardware test checks both Cortex-M33 CPUIDs (`0x411FD210`) and cross-checks writes through the other core's AP at all 13 rates. Reserve a scratch range before running a write test, save its contents and verify restoration through both APs.
+
+**Known issue, investigation deferred (2026-12-24).** Native SWD attach and basic RAM reads and writes passed on Pico 2. Sustained SRAM reads through Core 1 (AP1) intermittently returned `IO_FAULT` at 10 and 20 MHz. A reset was reported during testing. Its timing was not captured, so its role in individual failures remains unconfirmed. Five incidents showed `ACK=FAULT` and `STICKYERR`. One showed only WAIT. No read parity errors were observed. If this recurs without an intentional reset, retain the first error record and correlate it with a timestamped reset trace.
 
 ### RISC-V RAM reads
 

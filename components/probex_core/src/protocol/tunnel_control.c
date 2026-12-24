@@ -18,6 +18,9 @@
 #include "debug_transport.h"
 #include "probex_build_info.h"
 #include "probex_pal.h"
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#include "swd_diag.h"
+#endif
 #include "probex_sched.h"
 #include "paced_trace.h"
 #include "probex_usb.h"
@@ -46,6 +49,9 @@
 #define CONTROL_OP_STATUS_LED_BRIGHTNESS       0x28U
 #define CONTROL_OP_GET_STATUS_LED_STATE        0x29U
 #define CONTROL_OP_GET_NATIVE_DEBUG_CAPS       0x2aU
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#define CONTROL_OP_SWD_DIAGNOSTICS             0x72U
+#endif
 
 #if PROBEX_ENABLE_CJTAG && defined(PROBEX_CJTAG_FRAME_SCAN)
 #define CONTROL_OPTION_SUPPORTED_MASK PROBER_OPTION_CJTAG_IN_PAIR
@@ -598,6 +604,23 @@ probex_status_t tunnel_control_handle(probex_session_t *session, const tunnel_fr
     }
 
     switch (opcode) {
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    case CONTROL_OP_SWD_DIAGNOSTICS: {
+        /* Private C6 diagnostic build only. SWD1, then 0=read or 1=read and clear. */
+        if (request->body_length != 5U || memcmp(request->body, "SWD1", 4U) || request->body[4] > 1U)
+            return reply_status(reply, opcode, PROBER_STATUS_INVALID_ARGUMENT);
+        swd_diag_report_t report;
+        _Static_assert(sizeof(report) == 27U * 4U, "SWD1 layout");
+        if (tunnel_response_limit(session) < sizeof(report))
+            return reply_status(reply, opcode, PROBER_STATUS_OVERFLOW);
+        swd_diag_read(&report, request->body[4]);
+        reply_status(reply, opcode, PROBER_STATUS_OK);
+        /* ESP32-C6 is little endian. All fields are uint32_t. */
+        memcpy(reply->body, &report, sizeof(report));
+        reply->body_length = sizeof(report);
+        return PROBER_STATUS_OK;
+    }
+#endif
     case CONTROL_OP_ENUM_TUNNELS:
         return request->body_length == 0U ? handle_enum_tunnels(reply) : reply_status(reply, opcode, PROBER_STATUS_LENGTH_MISMATCH);
     case CONTROL_OP_GET_LIMITS:
