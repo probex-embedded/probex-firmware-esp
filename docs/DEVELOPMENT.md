@@ -81,7 +81,15 @@ In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI co
 
 SWD packets and raw sequences use SPI2 at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
 
-Run `python3 tests/test_c6_arm_spi.py` to test both settings. With an OK response and two trailing idle clocks, reads drop from four SPI submissions to three and writes from three to two. Each still uses 48 wire clocks without a leading idle. Captures on a C6 v0.1 with a DSLogic U3Pro16 at 500 MS/s and 1 GS/s verified all 13 clock rates, header bit order and turnaround clock counts. An Arm target is still needed to check SWDIO release timing, ACK position, WAIT/FAULT recovery and sustained throughput.
+On C6 SPI2 the first three received bits are ACK. On reads the fourth bit is D0. The packet adapter saves D0 and joins it to the following samples before checking parity. GPIO retains its turnaround bit and raw SWJ reads return the original samples. At acquisition the probe samples released SWCLK and chooses mode 0 for idle low or mode 3 for idle high. Matching the idle level avoids an extra rising edge between independent commands.
+
+Run `python3 tests/test_c6_arm_spi.py` to test combined and split transfers, WAIT, FAULT and parity errors. With an OK response and two trailing idle clocks, combining drops reads from four SPI submissions to three and writes from three to two. Both take 48 wire clocks without a leading idle. Earlier C6 v0.1 captures with a DSLogic U3Pro16 at 500 MS/s and 1 GS/s verified all 13 clock rates, header bit order and turnaround clock counts.
+
+### Native RP2350 SWD
+
+Only a DPIDR probe with no response (ACK 7) tries Dormant-to-SWD once. Native SWD memory commands map AP indices 0 and 1 to the RP2350 APv2 components at `0x2000` and `0x4000` after verifying DPIDR, TARGETID and AP IDR. The AHB5-AP uses secure transfers only when SDeviceEn permits them. The probe restores CSW when it closes the batch. Other ADIv6 layouts require explicit APv2 addresses through DAP batches.
+
+Run `python3 tests/test_c6_arm_memory.py` for selection, address banking, CSW restoration and ADIv5 regression cases. The RP2350 hardware test checks both Cortex-M33 CPUIDs (`0x411FD210`) and cross-checks writes through the other core's AP at all 13 rates. Reserve a scratch range before running a write test, save its contents and verify restoration through both APs.
 
 ### RISC-V RAM reads
 

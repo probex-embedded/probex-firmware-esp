@@ -690,14 +690,14 @@ static probex_status_t handle_probe_swd(tunnel_reply_t *reply)
         return reply_status(reply, ARM_OP_PROBE_SWD, PROBER_STATUS_SAFETY_INTERLOCK);
     }
 
-    /* Serialize this bounded (~2 ms) exchange with USB reset's emergency pad
+    /* Serialize this bounded probe (including optional wake) with USB reset's emergency pad
      * release so a turnaround cannot re-enable SWDIO after that release. */
     const uint32_t irq = probex_pal_irq_lock();
     if (probex_transport_protocol_reset_pending()) {
         probex_pal_irq_unlock(irq);
         return reply_status(reply, ARM_OP_PROBE_SWD, PROBER_STATUS_CANCELLED);
     }
-    const bool valid = probex_swd_transfer(PROBEX_SWD_MIN_HZ, true, 2U, &dpidr, &ack) &&
+    const bool valid = arm_dap_probe_swd(PROBEX_SWD_MIN_HZ, &dpidr, &ack) &&
                        (ack == 1U) && ((dpidr & 1U) != 0U) && (dpidr != UINT32_MAX);
     probex_pal_irq_unlock(irq);
 
@@ -819,7 +819,8 @@ static probex_status_t handle_transfer_swd(const tunnel_frame_t *request, tunnel
     if (probex_transport_protocol_reset_pending()) {
         return reply_status(reply, opcode, PROBER_STATUS_CANCELLED);
     }
-    const bool success = probex_swd_transfer(hz, (flags & 0x20U) != 0U, flags, &data, &ack);
+    const bool success = probe ? arm_dap_probe_swd(hz, &data, &ack)
+                               : probex_swd_transfer(hz, (flags & 0x20U) != 0U, flags, &data, &ack);
     if (probex_transport_protocol_reset_pending()) {
         return reply_status(reply, opcode, PROBER_STATUS_CANCELLED);
     }

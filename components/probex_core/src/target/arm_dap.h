@@ -80,6 +80,8 @@ probex_status_t arm_dap_batch_register(bool jtag, uint8_t flags, uint8_t ap, uin
  * @return ProbeX status for selection and identity validation.
  */
 probex_status_t arm_dap_batch_select_target(uint32_t targetsel, bool wake, uint64_t *identity, uint8_t *ack);
+/** Probe DPIDR, trying Dormant-to-SWD once if SWJ selection gets no response. */
+bool arm_dap_probe_swd(uint32_t hz, uint32_t *dpidr, uint8_t *ack);
 /** Access an ADIv6 AP register addressed by @p address.
  * @param[in] jtag true for JTAG, false for SWD. The caller owns the link.
  * @param[in] read true for a read, false for a write.

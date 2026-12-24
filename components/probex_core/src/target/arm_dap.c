@@ -7,6 +7,7 @@
 #if PROBEX_ENABLE_ARM
 #include "arm_jtag.h"
 #include "debug_transport.h"
+#include "swd_wire.h"
 
 #include "board_hal.h"
 #include "probex_layout.h"
@@ -457,6 +458,14 @@ static bool target_select_phase(batch_access_t *access, unsigned bits, bool driv
     return sent;
 }
 
+static bool dormant_to_swd(batch_access_t *access)
+{
+    return target_select_phase(access, 8U, true, 0xffU) &&
+        target_select_phase(access, 64U, true, UINT64_C(0x86852d956209f392)) &&
+        target_select_phase(access, 64U, true, UINT64_C(0x19bc0ea2e3ddafe9)) &&
+        target_select_phase(access, 12U, true, 0x1a0U);
+}
+
 static bool wake_multidrop_swd(batch_access_t *access)
 {
     /* Put either active protocol into Dormant, then send the SWD alert. */
@@ -464,10 +473,26 @@ static bool wake_multidrop_swd(batch_access_t *access)
         target_select_phase(access, 16U, true, 0xe3bcU) &&
         target_select_phase(access, 56U, true, UINT64_MAX) &&
         target_select_phase(access, 31U, true, 0x33bbbbbaU) &&
-        target_select_phase(access, 8U, true, 0xffU) &&
-        target_select_phase(access, 64U, true, UINT64_C(0x86852d956209f392)) &&
-        target_select_phase(access, 64U, true, UINT64_C(0x19bc0ea2e3ddafe9)) &&
-        target_select_phase(access, 12U, true, 0x1a0U);
+        dormant_to_swd(access);
+}
+
+bool arm_dap_probe_swd(uint32_t hz, uint32_t *dpidr, uint8_t *ack)
+{
+    /* A dormant single-drop DP can leave SWDIO pulled high. Never retry
+     * a transport error, WAIT, FAULT or a caller-supplied transfer. */
+    if (!probex_swd_transfer(hz, true, DP_DPIDR_R, dpidr, ack))
+        return false;
+    if (*ack != SWD_NO_ACK)
+        return true;
+    if (batch_safety() != PROBER_STATUS_OK || !probex_swd_start(hz))
+        return false;
+    batch_access_t access = {0};
+    const bool ok = dormant_to_swd(&access) &&
+        target_select_phase(&access, 56U, true, UINT64_MAX) &&
+        target_select_phase(&access, 8U, true, 0U) &&
+        probex_swd_exchange(DP_DPIDR_R, dpidr, ack);
+    probex_swd_stop();
+    return ok;
 }
 
 probex_status_t arm_dap_batch_select_target(uint32_t targetsel, bool wake, uint64_t *identity, uint8_t *ack)
@@ -536,23 +561,63 @@ static bool dap_read_pair(uint8_t first, uint8_t last, uint32_t *result)
     return !probex_transport_protocol_reset_pending() && probex_swd_mem_sequence(first, last, &discarded, result);
 }
 
+/* Native memory commands name an AP by index. Keep the actual SELECT value
+ * for banked accesses, and never cache a target identity across opens. */
+static uint32_t s_mem_ap_select;
+static uint32_t s_saved_rp2350_csw;
+
+static bool select_scalar_mem_ap(uint8_t ap, uint32_t *select, bool *rp2350)
+{
+    uint32_t dpidr;
+    if (!dap_write(DP_SELECT_W, *select) || !dap_word(DP_DPIDR_R, &dpidr) || !(dpidr & 1U))
+        return false;
+    if (((dpidr >> 12U) & 15U) < 3U)
+        return true; /* ADIv5 APSEL */
+
+    /* DPv3 uses APv2 component addresses. Only translate known RP2350
+     * cores. Other layouts require explicit addresses via the DAP batch. */
+    if (dpidr != 0x4c013477U || ap > 1U || !dap_write(DP_SELECT_W, 2U))
+        return false;
+    uint32_t targetid;
+    const bool identified = dap_word(DP_CTRL_STAT_R, &targetid);
+    if (!dap_write(DP_SELECT_W, 0U) || !identified || targetid != 0x00040927U)
+        return false;
+    const uint32_t base = ap == 0U ? 0x2000U : 0x4000U;
+    uint32_t idr;
+    if (!dap_write(DP_SELECT_W, base | 0xdf0U) || !dap_read_pair(AP_IDR_R, DP_RDBUFF_R, &idr) ||
+        idr != 0x34770008U)
+        return false;
+    *select = base | 0xd00U;
+    *rp2350 = true;
+    return dap_write(DP_SELECT_W, *select);
+}
+
 static bool mem_ap_configure(uint8_t ap, bool increment)
 {
     uint32_t csw;
-    const uint32_t select = (uint32_t)ap << 24U;
+    bool rp2350 = false;
+    uint32_t select = (uint32_t)ap << 24U;
     if (probex_swd_transaction && dap_sequences_ready()) {
         probex_swd_result_t result;
         if (probex_transport_protocol_reset_pending() ||
             !probex_swd_transaction(PROBEX_SWD_SELECT_CSW, select, 1U, NULL, &result))
             return false;
         csw = result.data[0];
-    } else if (!dap_write(DP_SELECT_W, select) || !dap_read_pair(AP_CSW_R, DP_RDBUFF_R, &csw)) {
+    } else if (!select_scalar_mem_ap(ap, &select, &rp2350) || !dap_read_pair(AP_CSW_R, DP_RDBUFF_R, &csw)) {
         return false;
     }
     if (!(csw & 0x40U) || probex_transport_protocol_reset_pending())
         return false;
-    /* Keep the AP's protection attributes and select 32-bit accesses. */
-    const uint32_t desired = (csw & ~0x37U) | (increment ? 0x12U : 0x02U);
+    s_mem_ap_select = select;
+    uint32_t desired = (csw & ~0x37U) | (increment ? 0x12U : 0x02U);
+    if (rp2350) {
+        /* The RP2350 AHB5-AP defaults to non-secure transfers. Use secure
+         * transfers only when SDeviceEn grants them. Restore CSW on close. */
+        if (csw & (1U << 23U))
+            desired &= ~(1U << 30U); /* HNONSEC */
+        if (!s_saved_rp2350_csw && desired != csw)
+            s_saved_rp2350_csw = csw;
+    }
     /* Compare the freshly drained CSW, never a value cached across sessions. */
     return desired == csw || dap_write(AP_CSW_W, desired);
 }
@@ -658,10 +723,17 @@ bool arm_dap_read_batch_matches(uint32_t hz, uint8_t ap)
     return s_mem_ap_open && !s_window_active && !s_mem_ap_write && s_mem_ap_hz == hz && s_mem_ap == ap;
 }
 
-static void close_swd_batch(void (*release)(void))
+static bool close_swd_batch(void (*release)(void))
 {
     if (!s_mem_ap_open)
-        return;
+        return true;
+    bool restored = true;
+    if (s_saved_rp2350_csw) {
+        uint32_t status;
+        restored = dap_write(DP_SELECT_W, s_mem_ap_select) && dap_write(AP_CSW_W, s_saved_rp2350_csw) &&
+                   dap_read_pair(DP_RDBUFF_R, DP_CTRL_STAT_R, &status) && !(status & DP_STICKY_ERRORS);
+        s_saved_rp2350_csw = 0U;
+    }
 #if !defined(ESP_PLATFORM)
     const uint32_t irq = probex_pal_irq_lock();
 #endif
@@ -672,6 +744,7 @@ static void close_swd_batch(void (*release)(void))
 #if !defined(ESP_PLATFORM)
     probex_pal_irq_unlock(irq);
 #endif
+    return restored;
 }
 
 #ifdef PROBEX_CJTAG_FRAME_SCAN
@@ -723,7 +796,7 @@ probex_status_t arm_dap_window_begin(uint32_t hz, uint8_t ap, uint32_t base)
     if (base & 15U)
         return PROBER_STATUS_INVALID_ARGUMENT;
     /* BD0..3 address TAR[31:4] directly and never advance TAR. */
-    if (!dap_write(AP_TAR_W, base) || !dap_write(DP_SELECT_W, ((uint32_t)ap << 24U) | 0x10U)) {
+    if (!dap_write(AP_TAR_W, base) || !dap_write(DP_SELECT_W, s_mem_ap_select | 0x10U)) {
         arm_dap_close_batch();
         return swd_fault();
     }
@@ -785,7 +858,7 @@ probex_status_t arm_dap_window_end(void)
         return PROBER_STATUS_INVALID_STATE;
     s_window_active = false;
     if (!s_mem_ap_open || (!probex_board_info()->arm_core_banked_reads && !dap_sequences_ready()) ||
-        !dap_write(DP_SELECT_W, (uint32_t)s_mem_ap << 24U)) {
+        !dap_write(DP_SELECT_W, s_mem_ap_select)) {
         arm_dap_close_batch();
         return swd_fault();
     }
@@ -847,7 +920,7 @@ probex_status_t arm_dap_sample_banked_begin(uint32_t hz, uint8_t ap, uint32_t ad
     if (status != PROBER_STATUS_OK) {
         return status;
     }
-    if (!dap_write(DP_SELECT_W, ((uint32_t)ap << 24U) | 0x10U)) {
+    if (!dap_write(DP_SELECT_W, s_mem_ap_select | 0x10U)) {
         arm_dap_close_batch();
         return swd_fault();
     }
@@ -978,7 +1051,7 @@ probex_status_t dap_memory(uint32_t hz, uint8_t ap, uint32_t address, unsigned w
     success = success && !(ctrl_stat & DP_STICKY_ERRORS);
     const bool cancelled = probex_transport_protocol_reset_pending();
     if (!keep_open || !success || cancelled)
-        arm_dap_close_batch();
+        success = close_swd_batch(probex_swd_stop) && success;
     if (cancelled)
         return PROBER_STATUS_CANCELLED;
     return success ? PROBER_STATUS_OK : PROBER_STATUS_IO_FAULT;

@@ -47,7 +47,7 @@ typedef struct { spi_transaction_t base; uint8_t command_bits,address_bits,dummy
 typedef struct { int command,address_lanes,data_lanes,address_len,dummy_clocks; uint32_t address; } probex_spi_phases_t;
 typedef struct { unsigned char tx_buf[1024],rx_buf[1024]; } esp_parlio_wire_t;
 static int clocks, jframes, fail_at=-1, jbits, jidle, transferred, phase_count, fail_phase=-1;
-static bool cs_high, cancel;
+static bool cs_high, cancel, swclk_idle_high;
 static unsigned dummy;
 enum { MAX_PHASES=256 };
 static uint64_t requests[8], responses[8], phase_data[MAX_PHASES], mosi[MAX_PHASES];
@@ -99,7 +99,7 @@ static int spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t
   * precede RX on C6, but a MOSI data phase cannot. */
  assert(dev->flags==(SPI_DEVICE_3WIRE|SPI_DEVICE_HALFDUPLEX|SPI_DEVICE_NO_DUMMY|
                      SPI_DEVICE_TXBIT_LSBFIRST|SPI_DEVICE_RXBIT_LSBFIRST));
- assert(!dev->mode && dev->spics_io_num==-1 && !dev->command_bits && !dev->address_bits && !dev->dummy_bits);
+ assert(dev->mode==(swclk_idle_high?3:0) && dev->spics_io_num==-1 && !dev->command_bits && !dev->address_bits && !dev->dummy_bits);
  assert(lock_count==1 && dma_mode==SPI_DMA_DISABLED && !cancel);
  if(swd_transfers++==fail_phase) return -1;
  if(swd_transfers==cancel_after) cancel=true;
@@ -173,7 +173,7 @@ static void swd_gpio_set(int pin,bool high){
 #undef esp_fast_gpio_output
 #undef esp_fast_gpio_get
 #define esp_fast_gpio_output(pin,en) do{if((pin)==ESP_PIN_TMS)gpio_drive=(en);}while(0)
-#define esp_fast_gpio_get(pin) ((gpio_in>>gpio_bits)&1U)
+#define esp_fast_gpio_get(pin) ((pin)==ESP_PIN_TCK ? swclk_idle_high : ((gpio_in>>gpio_bits)&1U))
 #define esp_fast_gpio_set swd_gpio_set
 #include "esp_arm.c"
 #undef esp_fast_gpio_set
@@ -187,10 +187,16 @@ enum { request_transfers=2-CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK };
 static void reset_swd(uint8_t ack){
  phase_count=swd_transfers=0;fail_phase=cancel_after=-1;cancel=false;
  memset(phase_data,0,sizeof phase_data);
- phase_data[1]=ack<<1;
+ phase_data[1]=ack;
 }
 static uint64_t with_parity(uint32_t value){
  return value|((uint64_t)__builtin_parity(value)<<32);
+}
+/* Model SPI2's wire samples, not the GPIO turnaround used by the common
+ * packet decoder. Byte 0 ends with D0 and the second RX starts at D1. */
+static void spi_reply(unsigned pos,uint8_t ack,uint32_t word){
+ phase_data[pos]=ack|((word&1U)<<3);
+ phase_data[pos+1]=with_parity(word)>>1;
 }
 static void check_packets(void){
  static const uint8_t headers[]={
@@ -202,8 +208,9 @@ static void check_packets(void){
    uint32_t initial=0x8421f013U^turn, incoming=0xd3c17e86U^turn, value=initial;
    uint8_t a=0xff;
    reset_swd(ack);
-   phase_data[1]|=0xe0|(turn?0x11:0); /* poison unused and turnaround bits */
-   phase_data[2]=with_parity(incoming)|((uint64_t)turn<<33);
+   spi_reply(1,ack,incoming);
+   phase_data[1]|=0xe0|(turn?0x10:0);
+   phase_data[2]|=(uint64_t)turn<<32|(uint64_t)!turn<<33;
    assert(swd_wire_packet(4,req,&value,&a,2,lead)&&a==ack);
    assert(phase_len[0]==8+lead&&phase_drive[0]&&mosi[0]==(headers[req&15]<<lead));
    assert(phase_len[1]==(read?4:5)&&!phase_drive[1]);
@@ -223,6 +230,14 @@ static void check_packets(void){
 }
 static void check_swd_errors(void){
  uint8_t a;uint32_t v=0;
+ /* Recorded 38-bit DPIDR response on the RP2350, including parity. */
+ reset_swd(0);phase_data[1]=9;phase_data[2]=UINT64_C(0x3a6009a3b);
+ assert(probex_swd_exchange(2,&v,&a)&&a==1&&v==0x4c013477);
+ /* Raw SWJ input is not a packet continuation. */
+ uint64_t raw=0;
+ reset_swd(0);phase_data[0]=UINT64_C(0x3a6009a3b9);
+ assert(probex_swd_sequence(38,false,0,&raw)&&raw==phase_data[0]);
+ v=0;
  reset_swd(1);phase_data[2]=1;
  assert(!probex_swd_exchange(0xf,&v,&a)&&!v&&a==1);
  assert(phase_count==4&&phase_drive[3]&&phase_len[3]==8&&!mosi[3]);
@@ -239,10 +254,10 @@ static void check_swd_errors(void){
    assert(!probex_swd_exchange(req,&v,&a)&&swd_transfers==request_transfers&&phase_count==2);
  }
  /* Retry only WAIT. A leading idle is sent exactly once. */
- reset_swd(2);phase_data[5]=2;phase_data[6]=with_parity(0x2ba01477);
+ reset_swd(2);spi_reply(5,1,0x2ba01477);
  assert(swd_wire_packet_retry(4,2,&v,&a,2,true)&&a==1&&v==0x2ba01477);
  assert(phase_count==8&&phase_len[0]==9&&mosi[0]==0x14a&&phase_len[4]==8&&mosi[4]==0xa5);
- reset_swd(2);for(unsigned i=0;i<SWD_MAX_ATTEMPTS;i++)phase_data[i*4+1]=4;
+ reset_swd(2);for(unsigned i=0;i<SWD_MAX_ATTEMPTS;i++)phase_data[i*4+1]=2;
  assert(swd_wire_packet_retry(4,2,&v,&a,2,false)&&a==2&&phase_count==4*SWD_MAX_ATTEMPTS);
  reset_swd(2);assert(swd_wire_packet_retry(4,0x12,&v,&a,2,false)&&a==2&&phase_count==4);
  reset_swd(4);assert(swd_wire_packet_retry(4,2,&v,&a,2,false)&&a==4&&phase_count==4);
@@ -252,19 +267,19 @@ static void check_swd_burst(void){
  uint32_t data[words];
  reset_swd(1);
  for(unsigned i=0;i<words;i++){
-   phase_data[4*i+1]=2;phase_data[4*i+2]=with_parity(0x10203040U+i);
+   spi_reply(4*i+1,1,0x10203040U+i);
  }
  assert(probex_swd_mem_ap_burst(words,NULL,(void*)data));
  int reads=swd_transfers;
  assert(reads==words*(request_transfers+2));
  reset_swd(1);
- for(unsigned i=0;i<words;i++)phase_data[3*i+1]=2;
+ for(unsigned i=0;i<words;i++)phase_data[3*i+1]=1;
  assert(probex_swd_mem_ap_burst(words,(void*)data,NULL));
  assert(swd_transfers==words*(request_transfers+1));
  for(unsigned i=0;i<words;i++)assert(data[i]==0x10203040U+i&&mosi[3*i+2]==with_parity(data[i]));
  printf("C6 SWD combined=%d, 64 MEM-AP words: %d read / %d write transactions\n",
         CONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK,reads,swd_transfers);
- reset_swd(1);phase_data[4]=4; /* WAIT on the second write */
+ reset_swd(1);phase_data[4]=2; /* WAIT on the second write */
  assert(!probex_swd_mem_ap_burst(words,(void*)data,NULL)&&phase_count==6);
  assert(phase_len[5]==8&&!mosi[5]);
 }
@@ -295,6 +310,9 @@ static void check_swd_rates(void){
  freq_error_khz=0;dev_count=0;
 }
 static void check_swd(void){
+ swclk_idle_high=true;
+ check_swd_rates();
+ swclk_idle_high=false;
  check_swd_rates();
  assert(probex_swd_start(20000000U) && dma_mode==SPI_DMA_DISABLED && lock_count==1);
  for(unsigned bits=1;bits<64;bits+=8){reset_swd(0);assert(probex_swd_sequence(bits,true,0xfedcba9876543211ULL,NULL));
@@ -303,7 +321,7 @@ static void check_swd(void){
  probex_swd_stop();assert(lock_count==0);dev_count=0;
  /* A raw SWJ select followed immediately by a DP read at the SPI threshold. */
  uint8_t a;uint32_t v=0;
- reset_swd(0);phase_data[5]=2;phase_data[6]=with_parity(0x2ba01477);
+ reset_swd(0);spi_reply(5,1,0x2ba01477);
  assert(probex_swd_transfer(1000000,true,2,&v,&a)&&a==1&&v==0x2ba01477);
  assert(!lock_count&&phase_count==8&&swd_transfers==4+request_transfers+2);
  assert(phase_len[0]==50&&phase_len[1]==16&&mosi[1]==0xe79e&&phase_len[2]==50&&phase_len[3]==4);
