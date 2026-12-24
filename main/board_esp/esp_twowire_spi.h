@@ -23,15 +23,18 @@ typedef struct {
     bool faulted;
 } esp_twowire_spi_t;
 
-static inline void tw_data_enable(bool enable)
+/* The wire owns both matrix outputs. Switch source and OE in one write
+ * so a software handoff cannot briefly enable the wrong data source. */
+static inline void tw_route(int pin, unsigned signal, bool software_oe)
 {
-    /* GPIO_ENABLE remains zero. Choose either SPI's per-phase OE or high-Z. */
-    gpio_ll_set_output_enable_ctrl(&GPIO, ESP_PIN_TMS, enable, false);
+    const gpio_func_out_sel_cfg_reg_t cfg = {.out_sel = signal, .oen_sel = software_oe};
+    GPIO.func_out_sel_cfg[pin].val = cfg.val;
 }
 
-static inline void tw_data_route(void)
+static inline void tw_data_enable(bool enable)
 {
-    gpio_ll_set_output_signal_matrix_source(&GPIO, ESP_PIN_TMS, FSPID_OUT_IDX, false);
+    /* GPIO_ENABLE for DATA is zero outside the narrow GPIO handoff. */
+    tw_route(ESP_PIN_TMS, FSPID_OUT_IDX, !enable);
 }
 
 static inline bool tw_update(uint32_t start, uint32_t timeout)
@@ -84,16 +87,19 @@ static inline bool tw_open(esp_twowire_spi_t *bus, uint32_t hz, bool idle_high)
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
     spi_ll_set_data_pin_idle_level(hw, idle_high);
     hw->user.cs_hold = 0;
+    /* The only address phase is the 32-bit RVSWD write field. */
+    spi_ll_set_addr_bitlen(hw, 32);
+    hw->user.usr_addr = 0;
     if (!tw_update(esp_cpu_get_cycle_count(), bus->timeout_cycles) ||
         probex_transport_protocol_reset_pending()) {
         tw_close(bus);
         return false;
     }
-    esp_fast_gpio_setup_input(ESP_PIN_TMS);
+    esp_fast_gpio_setup_bidir(ESP_PIN_TMS, false, idle_high);
     esp_fast_gpio_setup_bidir(ESP_PIN_TCK, true, true);
     esp_rom_gpio_connect_in_signal(ESP_PIN_TMS, FSPID_IN_IDX, false);
     esp_rom_gpio_connect_out_signal(ESP_PIN_TCK, FSPICLK_OUT_IDX, false, false);
-    tw_data_route();
+    tw_data_enable(false);
     return true;
 
 free_bus:
@@ -101,25 +107,39 @@ free_bus:
     return false;
 }
 
-/* No IDF queue traffic inside an acquired session. Bound both busy loops
- * and invalidate the wire after a fault. Never repeat a partial transfer. */
-static inline bool IRAM_ATTR tw_start(esp_twowire_spi_t *bus)
+/* Check cancellation at each launch boundary, including after UPDATE.
+ * A failed transfer must be parked, never retried on the same wire. */
+static inline bool tw_fault(esp_twowire_spi_t *bus)
 {
-    if (!bus->device || bus->faulted || probex_transport_protocol_reset_pending()) return false;
-    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
-    const uint32_t start = esp_cpu_get_cycle_count();
-    if (!tw_update(start, bus->timeout_cycles)) goto fault;
-    hw->cmd.val = (spi_cmd_reg_t){.usr = 1}.val;
-    while (hw->cmd.usr) {
-        if (esp_cpu_get_cycle_count() - start >= bus->timeout_cycles) goto fault;
-    }
-    return !probex_transport_protocol_reset_pending();
-
-fault:
     bus->faulted = true;
     (void)gpio_output_disable(ESP_PIN_TMS);
     (void)gpio_output_disable(ESP_PIN_TCK);
     return false;
+}
+
+static inline bool IRAM_ATTR tw_launch(esp_twowire_spi_t *bus, bool update)
+{
+    if (!bus->device || bus->faulted) return false;
+    if (update && !tw_update(esp_cpu_get_cycle_count(), bus->timeout_cycles)) return tw_fault(bus);
+    if (probex_transport_protocol_reset_pending()) return false;
+    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    hw->cmd.val = (spi_cmd_reg_t){.usr = 1}.val;
+    return true;
+}
+
+static inline bool IRAM_ATTR tw_wait(esp_twowire_spi_t *bus)
+{
+    spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    const uint32_t start = esp_cpu_get_cycle_count();
+    while (hw->cmd.usr) {
+        if (esp_cpu_get_cycle_count() - start >= bus->timeout_cycles) return tw_fault(bus);
+    }
+    return true;
+}
+
+static inline bool tw_start(esp_twowire_spi_t *bus)
+{
+    return tw_launch(bus, true) && tw_wait(bus);
 }
 
 /* 0..16 command bits, optionally followed by a 32-bit address field.
@@ -139,10 +159,7 @@ static inline bool tw_transfer(esp_twowire_spi_t *bus, unsigned cmd, unsigned bi
         };
         hw->user2.val = command.val;
     }
-    if (addr) {
-        spi_ll_set_addr_bitlen(hw, 32);
-        hw->addr.val = *addr;
-    }
+    if (addr) hw->addr.val = *addr;
     if (rx) hw->ms_dlen.val = rx - 1U;
     return tw_start(bus);
 }

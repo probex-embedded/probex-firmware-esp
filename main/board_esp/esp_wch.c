@@ -435,10 +435,11 @@ void probex_wch_rvswd_stop(void) { wch_stop(WCH_RVSWD); }
 static void IRAM_ATTR rvswd_narrow_handoff(void)
 {
     const uint32_t half = s_rvswd_half;
-    esp_fast_gpio_set(ESP_PIN_TCK, true);
-    esp_fast_gpio_set(ESP_PIN_TMS, true);
-    (void)gpio_output_enable(ESP_PIN_TCK);
-    (void)gpio_output_enable(ESP_PIN_TMS);
+    /* Both software latches start and end high. Preload the data enable
+     * before routing either pad to GPIO, keeping CLK high throughout. */
+    esp_fast_gpio_output(ESP_PIN_TMS, true);
+    tw_route(ESP_PIN_TCK, SIG_GPIO_OUT_IDX, true);
+    tw_route(ESP_PIN_TMS, SIG_GPIO_OUT_IDX, true);
     const uint32_t irq = probex_pal_irq_lock();
     esp_fast_gpio_set(ESP_PIN_TCK, false);
     esp_fast_gpio_set(ESP_PIN_TMS, false);
@@ -451,9 +452,8 @@ static void IRAM_ATTR rvswd_narrow_handoff(void)
     esp_fast_gpio_set(ESP_PIN_TCK, true);
     esp_fast_gpio_output(ESP_PIN_TMS, false);
     probex_pal_irq_unlock(irq);
-    esp_rom_gpio_connect_out_signal(ESP_PIN_TCK, FSPICLK_OUT_IDX, false, false);
+    tw_route(ESP_PIN_TCK, FSPICLK_OUT_IDX, false);
     tw_data_enable(false);
-    tw_data_route();
 }
 
 static bool rvswd_wake_spi(unsigned clocks)
@@ -485,31 +485,49 @@ static bool rvswd_frame_spi(const uint8_t *symbols, const uint32_t *payload, wch
     if (!tw_transfer(&s_rv_spi, header, 9, NULL, 3)) return false;
 
     spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
+    const bool early = !payload && symbols[13] == WCH_RVSWD_RELEASE;
+    const bool narrow = !payload && !early && s_rvswd_narrow;
     if (payload) {
         /* 01 + 32 payload bits + parity occupy CMD[3] and ADDR[32].
-         * This leaves the data phase free for all three reply bits. */
+         * The three-bit reply length is unchanged from the header. */
         const uint32_t addr = (*payload << 1) | symbols[46];
         if (!tw_transfer(&s_rv_spi, 2U | (*payload >> 31), 3, &addr, 3)) return false;
-        result->payload = 0;
-        result->tail = (hw->data_buf[0].val & 0xe0U) >> 1;
+    } else if (narrow) {
+        if (probex_transport_protocol_reset_pending()) return false;
+        rvswd_narrow_handoff();
+        if (!tw_transfer(&s_rv_spi, 0, 0, NULL, 36) ||
+            probex_transport_protocol_reset_pending()) return false;
+        tw_data_enable(true);
     } else {
-        const bool early = symbols[13] == WCH_RVSWD_RELEASE;
-        if (early) {
-            if (!tw_transfer(&s_rv_spi, 0, 1, NULL, 37)) return false;
-        } else if (s_rvswd_narrow) {
-            rvswd_narrow_handoff();
-            if (!tw_transfer(&s_rv_spi, 0, 0, NULL, 36)) return false;
-            tw_data_enable(true);
-        } else if (!tw_transfer(&s_rv_spi, 1, 2, NULL, 36)) return false;
-        /* MSB first within each FIFO byte. Skip the extra turnaround
-         * sample for early release, carrying the last payload bit across. */
-        const uint32_t lo = __builtin_bswap32(hw->data_buf[0].val);
-        const uint8_t hi = hw->data_buf[1].val;
+        /* Same command + MISO phases as the header. Change only lengths
+         * and the one- or two-bit command. */
+        const spi_user2_reg_t cmd = {
+            .usr_command_bitlen = !early, .usr_command_value = early ? 0 : 0x40,
+            .mst_rempty_err_end_en = 1,
+        };
+        hw->user2.val = cmd.val;
+        hw->ms_dlen.val = early ? 36U : 35U;
+        if (!tw_start(&s_rv_spi)) return false;
+    }
+
+    /* Start the stop transaction once the raw reply is safe in registers.
+     * Decode the payload while SPI2 sends 110 and returns DATA high. */
+    const uint32_t low = hw->data_buf[0].val;
+    const uint8_t hi = payload ? 0 : hw->data_buf[1].val;
+    hw->user.val = (spi_user_reg_t){.sio = 1, .usr_command = 1}.val;
+    hw->user2.val = (spi_user2_reg_t){
+        .usr_command_bitlen = 2, .usr_command_value = 0xc0, .mst_rempty_err_end_en = 1,
+    }.val;
+    if (!tw_launch(&s_rv_spi, true)) return false;
+    if (payload) {
+        result->payload = 0;
+        result->tail = (low & 0xe0U) >> 1;
+    } else {
+        const uint32_t lo = __builtin_bswap32(low);
         result->payload = early ? (lo << 1) | (hi >> 7) : lo;
         result->tail = (hi << early) & 0xf0U;
     }
-    /* Slots 50, 51 and stop. D_POL returns DATA high with CLK high. */
-    return tw_transfer(&s_rv_spi, 6, 3, NULL, 0);
+    return tw_wait(&s_rv_spi) && !probex_transport_protocol_reset_pending();
 }
 
 #else

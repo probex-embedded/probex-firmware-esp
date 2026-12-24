@@ -99,7 +99,11 @@ Each OScan1 bit uses a two-bit SPI command for nTDI and TMS, then a one-bit MISO
 
 Each 53-clock RVSWD short frame starts with nine request bits and three turnaround clocks. The next 38 clocks carry a three-bit command and 32-bit address field for write control, payload and parity followed by three response bits. Reads capture 36 bits, or 37 with the first discarded for early release. Narrow replies use GPIO for zero-based slots 12 and 13 to release DATA immediately at the rising edge, then SPI2 captures 36 bits. The last three clocks send 110 and DATA rises with CLK high. A read is published only after completion.
 
-Run `python3 tests/test_c6_twowire_spi.py`, `python3 tests/test_c6_rvswd.py` and `python3 tests/test_c6_phy.py` for hardware and GPIO coverage. Internal loopback tests use known replies, parity and ACK values. Real target turnaround and timing margins under Wi-Fi load still require separate checks.
+cJTAG prepares the next nTDI/TMS pair during the current transfer. It synchronizes SPI2 registers only for the first pair in each scan and when the pair changes. At acquisition, a unique GPIO matrix match permits direct PCNT reads. Otherwise reads use the driver handle. RVSWD saves the FIFO words before launching the stop clocks and decodes them during that transfer. Narrow handoff switches source and output enable in one matrix write per pin. Each SPI2 launch still checks for cancellation.
+
+A RAM test on the C6 used DSLogic at 500 MS/s. The gap is the falling-edge interval across a transaction boundary minus one nominal period. Frame time runs from the first falling edge to the last rising edge. Against `9b1c7b4` at 10 MHz, the median gap in a mixed 64-bit cJTAG scan fell from 2.324 µs to 1.300 µs and the median scan time from 164.326 µs to 97.450 µs. The two median gaps in a normal RVSWD read fell from 1.550 and 1.725 µs to 1.176 and 1.224 µs respectively. Interrupts can still stretch individual gaps.
+
+Run `python3 tests/test_c6_twowire_spi.py`, `python3 tests/test_c6_rvswd.py` and `python3 tests/test_c6_phy.py` for host coverage of hardware and GPIO paths. Internal loopback tests use known replies, parity and ACK values. Real target turnaround and timing margins under Wi-Fi load still require separate checks.
 
 ### Arm SWD request and ACK
 
