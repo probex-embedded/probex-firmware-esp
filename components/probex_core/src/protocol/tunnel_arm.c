@@ -13,6 +13,9 @@
 #include "board_hal.h"
 #include "debug_transport.h"
 #include "probex_pal.h"
+#ifdef PROBEX_SWD_DIAGNOSTICS
+#include "swd_diag.h"
+#endif
 #include "probex_pin_arbiter.h"
 #include "probex_transport.h"
 #include "tunnel_riscv_debug.h"
@@ -514,17 +517,20 @@ static probex_status_t handle_arm_swj_pins(const probex_session_t *session, cons
     }
     if (s_swj_transport && s_swj_transport != transport)
         tunnel_arm_release_swj_pins();
-    /* Static pin control must not install the ESP SPI2 clock/data mux.
-     * At this rate both detached links acquire native GPIO; no clocks are sent. */
+    if (!s_swj_transport) {
 #ifdef ESP_PLATFORM
-    const uint32_t pin_hz = PROBEX_SWD_MIN_HZ;
+        /* Even the slowest SWD sequence now uses SPI2. Static SWJ control
+         * needs the GPIO mux and must not generate a clock. */
+        const bool ready = jtag ? start_dfp_wire(PROBEX_SWD_MIN_HZ, true, attached)
+                                : probex_board_swd_pins_acquire();
 #else
-    const uint32_t pin_hz = 1000000U;
+        const bool ready = start_dfp_wire(1000000U, jtag, attached);
 #endif
-    if (!s_swj_transport && !start_dfp_wire(pin_hz, jtag, attached)) {
-        stop_dfp_wire(jtag);
-        status = dfp_wire_safety();
-        return reply_status(reply, opcode, status == PROBER_STATUS_OK ? PROBER_STATUS_UNAVAILABLE : status);
+        if (!ready) {
+            stop_dfp_wire(jtag);
+            status = dfp_wire_safety();
+            return reply_status(reply, opcode, status == PROBER_STATUS_OK ? PROBER_STATUS_UNAVAILABLE : status);
+        }
     }
     s_swj_transport = transport;
     s_swj_attached = attached;
@@ -687,14 +693,14 @@ static probex_status_t handle_probe_swd(tunnel_reply_t *reply)
         return reply_status(reply, ARM_OP_PROBE_SWD, PROBER_STATUS_SAFETY_INTERLOCK);
     }
 
-    /* Serialize this bounded (~2 ms) exchange with USB reset's emergency pad
+    /* Serialize this bounded probe (including optional wake) with USB reset's emergency pad
      * release so a turnaround cannot re-enable SWDIO after that release. */
     const uint32_t irq = probex_pal_irq_lock();
     if (probex_transport_protocol_reset_pending()) {
         probex_pal_irq_unlock(irq);
         return reply_status(reply, ARM_OP_PROBE_SWD, PROBER_STATUS_CANCELLED);
     }
-    const bool valid = probex_swd_transfer(PROBEX_SWD_MIN_HZ, true, 2U, &dpidr, &ack) &&
+    const bool valid = arm_dap_probe_swd(PROBEX_SWD_MIN_HZ, &dpidr, &ack) &&
                        (ack == 1U) && ((dpidr & 1U) != 0U) && (dpidr != UINT32_MAX);
     probex_pal_irq_unlock(irq);
 
@@ -816,7 +822,8 @@ static probex_status_t handle_transfer_swd(const tunnel_frame_t *request, tunnel
     if (probex_transport_protocol_reset_pending()) {
         return reply_status(reply, opcode, PROBER_STATUS_CANCELLED);
     }
-    const bool success = probex_swd_transfer(hz, (flags & 0x20U) != 0U, flags, &data, &ack);
+    const bool success = probe ? arm_dap_probe_swd(hz, &data, &ack)
+                               : probex_swd_transfer(hz, (flags & 0x20U) != 0U, flags, &data, &ack);
     if (probex_transport_protocol_reset_pending()) {
         return reply_status(reply, opcode, PROBER_STATUS_CANCELLED);
     }
@@ -940,8 +947,14 @@ static probex_status_t handle_arm_dap_memory(const probex_session_t *session, co
     }
 
     const uint8_t *write_data = read ? NULL : body + ARM_DAP_MEMORY_BODY_SIZE;
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    swd_diag_frame((swd_diag_frame_t){request->tag, hz, ap, address, words});
+#endif
     const probex_status_t status = arm_dap_memory(hz, ap, address, words, write_data, &reply->body[0],
                                                   session->arm_memory_queued);
+#ifdef PROBEX_SWD_DIAGNOSTICS
+    swd_diag_frame((swd_diag_frame_t){0});
+#endif
     reply_status(reply, opcode, status);
     if (read && status == PROBER_STATUS_OK) {
         reply->body_length = words * 4U;

@@ -12,7 +12,7 @@
 #include "hal/parlio_periph.h"
 
 #define ESP_PARLIO_MAX_BYTES 4096U
-#define WIRE_MIN_CLOCKS 32U
+#define WIRE_MIN_CLOCKS 8U
 /* Soft RX delimiter lengths, not separate GDMA descriptor rings. */
 #define WIRE_DENSE_MAX 128U
 #define WIRE_DENSE_COUNT ((WIRE_DENSE_MAX - WIRE_MIN_CLOCKS) / 8U + 1U)
@@ -47,11 +47,11 @@ static inline unsigned wire_block_clocks(unsigned index)
            : wire_long_clocks[index - WIRE_DENSE_COUNT];
 }
 
-/* Use the largest prebuilt block. For example 520 TCK costs one 512 DMA
- * and eight exact GPIO clocks, not several extra SDK submissions. */
+/* Round the last byte up for RX. For longer vectors take a prebuilt
+ * prefix, e.g. 520 clocks use 512 + 8. Only the last block can have padding. */
 static inline unsigned wire_block_index(unsigned remaining)
 {
-    unsigned n = remaining & ~7U;
+    unsigned n = (remaining + 7U) & ~7U;
     if (n >= WIRE_MAX_CLOCKS) return WIRE_DENSE_COUNT + 1U;
 #if WIRE_DMI_MAX_FRAMES >= 4
     if (n > WIRE_DENSE_MAX) {
@@ -105,11 +105,10 @@ static inline void esp_parlio_wire_deinit(esp_parlio_wire_t *w)
 }
 
 static inline bool esp_parlio_wire_init(esp_parlio_wire_t *w, uint32_t hz,
-                                        int clk, int d0, int d1, int sense,
-                                        parlio_sample_edge_t sample, parlio_shift_edge_t shift)
+                                        int clk, int d0, int d1, int sense)
 {
     if (!w || !hz || clk < 0 || d0 < 0 || d1 < 0 || sense < 0 ||
-        sense == d0 || sense == d1 || sample != PARLIO_SAMPLE_EDGE_POS) return false;
+        sense == d0 || sense == d1) return false;
     if (w->tx_buf) {
         esp_parlio_wire_deinit(w);
         if (w->tx_buf) return false;
@@ -132,7 +131,7 @@ static inline bool esp_parlio_wire_init(esp_parlio_wire_t *w, uint32_t hz,
         .output_clk_freq_hz=2U*hz, .data_width=4,
         .data_gpio_nums={d0,d1,clk,GPIO_NUM_NC}, .clk_out_gpio_num=GPIO_NUM_NC,
         .valid_gpio_num=GPIO_NUM_NC, .trans_queue_depth=1, .max_transfer_size=WIRE_MAX_CLOCKS,
-        .shift_edge=shift, .bit_pack_order=PARLIO_BIT_PACK_ORDER_LSB,
+        .shift_edge=PARLIO_SHIFT_EDGE_NEG, .bit_pack_order=PARLIO_BIT_PACK_ORDER_LSB,
     };
     parlio_rx_unit_config_t rx = {
         .trans_queue_depth=1, .max_recv_size=WIRE_MAX_CLOCKS/8, .data_width=1,
@@ -142,9 +141,13 @@ static inline bool esp_parlio_wire_init(esp_parlio_wire_t *w, uint32_t hz,
     };
     if (parlio_new_tx_unit(&tx, &w->tx) != ESP_OK ||
         parlio_new_rx_unit(&rx, &w->rx) != ESP_OK) goto fail;
+    /* C6 external TCK, IDF 6.1.1 writes the enum directly to RX_CLK_EDGE_SEL.
+     * A split-edge test (opposite data on each half-cycle) samples rising
+     * TCK with selector 0. Selector 1 samples the falling edge. */
+    _Static_assert(PARLIO_SAMPLE_EDGE_NEG == 0, "Recheck C6 PARLIO RX edge mapping");
     for (unsigned i=0; i<WIRE_LENGTHS; ++i) {
         parlio_rx_soft_delimiter_config_t cfg = {
-            .sample_edge=sample, .bit_pack_order=PARLIO_BIT_PACK_ORDER_LSB,
+            .sample_edge=PARLIO_SAMPLE_EDGE_NEG, .bit_pack_order=PARLIO_BIT_PACK_ORDER_LSB,
             .eof_data_len=wire_block_clocks(i) / 8U,
         };
         if (parlio_new_rx_soft_delimiter(&cfg, &w->delim[i]) != ESP_OK) goto fail;
@@ -196,9 +199,22 @@ static inline void wire_prepare_wave(esp_parlio_wire_t *w, const uint8_t *symbol
     }
 }
 
+/* The C6 soft delimiter counts whole bytes. After TX is idle low, pulse
+ * only the PARLIO RX clock input to finish a partial byte. Keep its source
+ * connected to TCK throughout. Neither the output pad nor the TAP moves. */
+static inline void wire_finish_rx_byte(unsigned bits)
+{
+    const int sig = soc_parlio_signals[0].rx_units[0].clk_in_sig;
+    for (unsigned j = 0; j < bits; ++j) {
+        GPIO.func_in_sel_cfg[sig].in_inv_sel = 1;
+        GPIO.func_in_sel_cfg[sig].in_inv_sel = 0;
+    }
+}
+
 /* The caller owns the wire. On success wave may be submitted again and
  * samples remains valid until the next receive. On failure both may be gone. */
-static inline bool wire_dma_block(esp_parlio_wire_t *w, unsigned i, bool capture, uint32_t idle)
+static inline bool wire_dma_block(esp_parlio_wire_t *w, unsigned i, bool capture,
+                                  uint32_t idle, unsigned pad)
 {
     if (probex_transport_protocol_reset_pending()) return false;
     const unsigned n = wire_block_clocks(i);
@@ -215,6 +231,7 @@ static inline bool wire_dma_block(esp_parlio_wire_t *w, unsigned i, bool capture
     const parlio_transmit_config_t cfg = {.idle_value = idle & 3U};
     if (parlio_tx_unit_transmit(w->tx, w->wave, n * 8U, &cfg) != ESP_OK ||
         parlio_tx_unit_wait_all_done(w->tx, 50) != ESP_OK) goto fail;
+    if (capture && pad) wire_finish_rx_byte(pad);
     if (capture && (parlio_rx_unit_wait_all_done(w->rx, 50) != ESP_OK || w->received != eof_bytes ||
                     parlio_rx_soft_delimiter_start_stop(w->rx, w->delim[i], false) != ESP_OK)) goto fail;
     return true;
@@ -232,29 +249,35 @@ static inline bool esp_parlio_wire_xfer(esp_parlio_wire_t *w, size_t clocks,
 {
     if (!w || !w->initialized || w->faulted || !clocks || clocks>ESP_PARLIO_MAX_BYTES*4U)
         return false;
-    size_t pos=0;
-    while (clocks-pos >= WIRE_MIN_CLOCKS) {
-        const unsigned i = wire_block_index((unsigned)(clocks - pos));
-        const unsigned n = wire_block_clocks(i);
+    size_t pos = 0;
+    while (clocks - pos >= 2U) {
+        const unsigned remaining = (unsigned)(clocks - pos);
+        const unsigned i = wire_block_index(remaining);
+        const unsigned span = wire_block_clocks(i);
+        const unsigned n = remaining < span ? remaining : span;
+        const unsigned pad = span - n;
         wire_prepare_wave(w, w->tx_buf + pos / 4U, n);
-        if (!wire_dma_block(w, i, capture, idle)) return false;
-        if (capture) memcpy(w->rx_buf + pos / 8U, w->samples, n / 8U);
-        pos+=n;
-    }
-    if (pos<clocks) {
-        if (probex_transport_protocol_reset_pending()) return false;
-        wire_select_gpio(w,true);
-        if (capture) memset(w->rx_buf+pos/8,0,(clocks-pos+7)/8);
-        for (; pos<clocks; ++pos) {
-            unsigned sym=(w->tx_buf[pos/4] >> (2U*(pos%4)))&3U;
-            esp_fast_gpio_set(w->d0,sym&1U);
-            esp_fast_gpio_set(w->d1,sym&2U);
-            esp_delay_cycles(w->half);
-            esp_fast_gpio_set(w->clk,true);
-            if (capture && esp_fast_gpio_get(w->sense)) w->rx_buf[pos/8] |= 1U<<(pos%8);
-            esp_delay_cycles(w->half);
-            esp_fast_gpio_set(w->clk,false);
+        /* Zero waveform bytes hold TCK low for both halves of each slot. */
+        if (pad) memset(w->wave + n, 0, pad);
+        if (!wire_dma_block(w, i, capture, idle, pad)) return false;
+        if (capture) {
+            if (pad) w->samples[span / 8U - 1U] &= 0xffU >> pad;
+            memcpy(w->rx_buf + pos / 8U, w->samples, span / 8U);
         }
+        pos += n;
+    }
+    /* A single control clock has no inter-edge period to maintain. */
+    if (pos < clocks) {
+        if (probex_transport_protocol_reset_pending()) return false;
+        wire_select_gpio(w, true);
+        const unsigned sym = w->tx_buf[pos / 4U];
+        esp_fast_gpio_set(w->d0, sym & 1U);
+        esp_fast_gpio_set(w->d1, sym & 2U);
+        esp_delay_cycles(w->half);
+        esp_fast_gpio_set(w->clk, true);
+        if (capture) w->rx_buf[pos / 8U] = esp_fast_gpio_get(w->sense);
+        esp_delay_cycles(w->half);
+        esp_fast_gpio_set(w->clk, false);
     }
     return true;
 }

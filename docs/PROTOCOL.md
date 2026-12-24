@@ -36,16 +36,18 @@ features from a board name:
 | `0x01` | RISC-V Debug | SBA, abstract register/memory access, progbuf, triggers |
 | `0x02` | Raw JTAG | 4-wire IEEE 1149.1 scans (up to **20 MHz**, PARLIO TX+RX DMA) |
 | `0x03` | Arm CoreSight | SWD (SPI2 3-wire) and JTAG-DP (PARLIO), up to **20 MHz** |
-| `0x04` | WCH Direct | SDI (up to **10 MHz**, RMT 80 MHz) and RVSWD (up to **1 MHz**, direct GPIO) |
-| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1 (up to **1 MHz** direct GPIO) |
+| `0x04` | WCH Direct | SDI (up to **10 MHz**, RMT 80 MHz) and RVSWD (up to **10 MHz**, SPI2) |
+| `0x05` | Raw cJTAG | IEEE 1149.7 OScan1 (TCKC up to **10 MHz**, SPI2 + PCNT) |
 | `0x11` | Hardware SPI2 | `x1`/`x2` GDMA transfers on native FSPI IO_MUX (QSPI removed) |
 | `0x80` | Private GPIO/Reset | 6 logical GPIOs (`IO0`–`IO5`) + `nRST` / `nTRST` |
 
-On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO; tunnel `0x11` still uses GDMA.
+On C6, SWD phases (up to 64 bits) use the polled SPI2 FIFO. Tunnel `0x11` still uses GDMA. SWD uses an 80 MHz source and a divider that keeps the nominal SWCLK at or below the request. Requests of 3, 6, 12 and 15 MHz yield approximately 2.963, 5.714, 11.429 and 13.333 MHz respectively. The remaining nine rates divide evenly. These rates exclude gaps between transactions.
 
-At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits; one BYPASS bit makes it 41 → 48. Slower links and raw JTAG vectors keep the exact requested count (e.g. raw 46 = 40 DMA + 6 GPIO).
+At 8 MHz and above, **only** dedicated RV DMI / Arm JTAG-DP scans may append 0–7 clocks in Run-Test/Idle. The requested minimum idle always comes first. For a 46-clock DMI frame, minimum idle values 0, 7 and 18 give 48, 56 and 64 TCK respectively. A 40-clock Arm scan already fits. One BYPASS bit adds one clock and rounds the scan up to 48. Slower links and raw JTAG vectors keep the exact requested count.
 
-A 48-TCK block transmits 48 waveform bytes and captures 6 TDO bytes in an 8-byte DMA buffer (capacity rounded to a whole 32-bit word) (56 TCK: 7 in 8). The delimiter ends capture at 6 or 7, not at buffer capacity; any other completion count fails the scan without replay. The edge model verifies these cases. On a real C6, check the final partial GDMA word, TCK count and readback before quoting throughput.
+All 13 four-wire JTAG rates divide evenly from 240 MHz. Each waveform byte spans one TCK period. A raw 46-clock scan uses one DMA transfer with 46 clock pulses followed by two bytes that hold TCK low. For capture, the probe completes the last byte inside the receiver and clears unused bits before returning data. The target sees exactly 46 rising edges. Nominal rates exclude individual GPIO clocks and gaps between DMA blocks.
+
+A 48-clock scan captures 6 TDO bytes and a 56-clock scan captures 7. Both use an 8-byte DMA buffer aligned to a whole 32-bit word. A mismatched receive count fails the scan without replay.
 
 Ordinary reads (`0x12`), stream reads (`0x15`) and explicit SBA reads (`0x27`) assume repeatable RAM. Their aligned 32-bit SBA path and contiguous RTT RAM segments may use [multi-frame DMA](DEVELOPMENT.md#risc-v-ram-reads). The probe has no target memory map. Use exact SBA (width flag `0x80`) for MMIO, FIFOs and read-clear registers. Writes, exact operations and periodic samples keep their existing paths.
 
@@ -57,8 +59,8 @@ On ESP32-C6, ARM `SWJ_PINS` can drive the clock, mode/data, JTAG TDI and target 
 
 Supported debug clock steps:
 - **JTAG / Arm JTAG / Arm SWD:** `100 kHz, 500 kHz, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20 MHz` (**13 steps**)
-- **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1 MHz` (**3 steps**)
-- **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**)
+- **cJTAG / RVSWD (direct wiring, `DATA_nOE = -1`):** `100 kHz, 500 kHz, 1, 2, 4, 5, 8, 10 MHz` (**8 steps**). These are clocks within an SPI2 transaction. With `PROBEX_TWOWIRE_SPI` off, only the first three rates are available.
+- **WCH SDI:** `100 kHz, 500 kHz, 1–10 MHz` (**12 steps**). A regular slot spans 12 reference periods. Open-drain rise time limits the usable rate.
 - **Hardware SPI2 (`0x11`):** `50 kHz – 80 MHz` (upper bound, rounded down to an available divider rate and reported in integer Hz)
 
 ## 3. Bluetooth LE Wi-Fi Provisioning

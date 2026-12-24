@@ -45,6 +45,7 @@ static unsigned sent, freed, edges;
 #define esp_fast_gpio_set(p,v) do {if ((p)==2 && (v)) edges++;} while(0)
 #define esp_fast_gpio_get(p) false
 #define esp_delay_cycles(n) ((void)0)
+#define wire_finish_rx_byte(bits) assert((bits)==2)
 #define parlio_rx_unit_receive(u,p,n,c) ((void)(n),(void)(c),ESP_OK)
 #define parlio_rx_soft_delimiter_start_stop(u,d,b) ESP_OK
 #define parlio_tx_unit_transmit(u,p,n,c) ((void)(c),++sent,ESP_OK)
@@ -68,7 +69,7 @@ int main(void) {
             .tx=1,.rx=2,.tx_enabled=true,.rx_enabled=true,.initialized=true,.clk=2,.d0=0,.d1=1};
         s_parlio.delim[wire_block_index(48)]=6;
         memset(p,0xa5,12);
-        assert(!esp_parlio_wire_xfer(&s_parlio,48,true,0));
+        assert(!esp_parlio_wire_xfer(&s_parlio,retain ? 46 : 48,true,0));
         assert(!s_parlio.initialized && (s_parlio.tx_buf!=NULL)==retain);
         assert(!jtag_gpio_backend_reset());
         assert(!esp_jtag_select_gpio());

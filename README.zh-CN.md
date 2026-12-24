@@ -16,8 +16,8 @@
 | `0x01` | RISC-V Debug | SBA、抽象命令、Progbuf、触发器。≥8 MHz 时，连续 32 位 RAM 读取支持 [PARLIO 多帧传输](docs/DEVELOPMENT_zh.md#risc-v-连续-ram-读取) |
 | `0x02` | Raw 4-wire JTAG | 请求最高 20 MHz（PARLIO + 精确 GPIO 控制序列） |
 | `0x03` | Arm CoreSight（SWD 与 JTAG） | 请求最高 20 MHz（SPI2 FIFO 轮询收发三线 SWD / PARLIO JTAG） |
-| `0x04` | WCH Direct（SDI / RVSWD） | SDI 参考时钟最高 10 MHz（RMT）· RVSWD 最高 1 MHz（直连 GPIO） |
-| `0x05` | Raw cJTAG（OScan1） | 请求最高 1 MHz（直连 GPIO） |
+| `0x04` | WCH Direct（SDI / RVSWD） | SDI 参考时钟最高 10 MHz（RMT）· RVSWD 最高 10 MHz（SPI2） |
+| `0x05` | Raw cJTAG（OScan1） | TCKC 最高 10 MHz（SPI2 + PCNT） |
 | `0x11` | 硬件 SPI2 + GDMA | 原生 FSPI IO_MUX `x1`/`x2` DMA（已移除 QSPI） |
 | `0x80` | 逻辑 GPIO 与复位 | 6 路逻辑 GPIO（`IO0`–`IO5`）+ 开漏 `nRST`/`nTRST` |
 

@@ -25,6 +25,42 @@ menu "ProbeX ESP Configuration"
             Pin the ProbeX protocol and wire-driving task to Core 1 on dual-core
             chips to isolate timing from Wi-Fi/BLE ISRs on Core 0.
 
+    config PROBEX_SWD_COMBINE_REQUEST_ACK
+        bool "Combine SWD request and ACK in one SPI2 transaction"
+        default y
+        help
+            Send the request as a variable-length SPI command and sample
+            turnaround and ACK immediately afterwards. Disable to compare
+            against separate transfers on hardware. GPIO SWD is unchanged.
+
+    config PROBEX_SWD_SPI_FAST
+        bool "Use the SPI2 FIFO directly for SWD"
+        depends on IDF_TARGET_ESP32C6
+        default y
+        help
+            Keep the SPI master driver responsible for the bus, pins and clock.
+            Launch SWD phases on the acquired SPI2 host without building an
+            IDF transaction for every short transfer. Disable to compare
+            against the polling driver.
+
+    config PROBEX_SWD_DIAGNOSTICS
+        bool "Record SWD ACKs and the first wire error (bench only)"
+        depends on IDF_TARGET_ESP32C6
+        default n
+        help
+            Keep counters and first-error metadata in RAM. Read or clear them
+            via the diagnostic control command. No target data is retained.
+            The extra instrumentation changes packet timing.
+
+    config PROBEX_TWOWIRE_SPI
+        bool "Use SPI2 for cJTAG OScan1 and WCH RVSWD"
+        depends on IDF_TARGET_ESP32C6
+        default y
+        help
+            Let SPI2 generate clock edges and switch the shared data pin
+            during each transaction. Disable for the original GPIO backends
+            at 100 kHz, 500 kHz and 1 MHz.
+
     choice PROBEX_JTAG_RAM_BURST
         prompt "Maximum PARLIO frames per RISC-V RAM read burst"
         default PROBEX_JTAG_RAM_BURST_2
@@ -98,8 +134,8 @@ menu "ProbeX ESP Configuration"
             default 6 if IDF_TARGET_ESP32C6
             default 12
             help
-                ESP32-C6: GPIO 6 is native FSPICLK (IO_MUX). Driven by PARLIO clk_out
-                or SPI2 SCLK up to 20 MHz.
+                ESP32-C6: GPIO 6 is native FSPICLK (IO_MUX). Four-wire JTAG uses
+                PARLIO TX data[2] for TCK. SWD uses SPI2 SCLK up to 20 MHz.
 
         config PROBEX_PIN_TMS
             int "TMS / TMSC / SWDIO / RVSWD_IO / SDI GPIO"
@@ -109,7 +145,8 @@ menu "ProbeX ESP Configuration"
             help
                 ESP32-C6: GPIO 7 is native FSPID (IO_MUX). Pairing CLK=GPIO6 and
                 SWDIO=GPIO7 puts both 2-wire signals on native IO_MUX for clean
-                20 MHz SPI2 3-wire SWD, PARLIO cJTAG, and 80 MHz-tick RMT WCH SDI.
+                20 MHz SPI2 3-wire SWD. Four-wire JTAG uses PARLIO TX data[1]
+                for TMS. cJTAG and RVSWD share SPI2 in mode 3. SDI uses open-drain RMT.
 
         config PROBEX_PIN_TDI
             int "TDI / SPI_CS# GPIO"
@@ -118,7 +155,7 @@ menu "ProbeX ESP Configuration"
             default 11
             help
                 ESP32-C6: GPIO 18 is non-strapping FSPICS2. Used as TDI in 4-wire
-                JTAG (PARLIO TX data[1]) and as software CS# in SPI2 mode.
+                JTAG (PARLIO TX data[0]) and as software CS# in SPI2 mode.
 
         config PROBEX_PIN_TDO
             int "TDO / SPI_MISO GPIO"

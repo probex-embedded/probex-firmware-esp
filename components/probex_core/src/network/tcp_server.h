@@ -8,6 +8,7 @@
  * lwIP callbacks. RX credit is returned on consumption, not on arrival.
  */
 #pragma once
+#include <stdatomic.h>
 #include "probex_vendor_tx_slots.h"
 
 /** Bind the configured TCP port and register the accept callback.
@@ -33,6 +34,11 @@ bool probex_tcp_sending(void);
 
 /** @return True if a disconnected client requested protocol cleanup; lock-free observation only. */
 bool probex_tcp_reset_pending(void);
+
+/** Read-only flag for per-clock polling on the TCP-only ESP port.
+ * Stable for the lifetime of the firmware. Cleanup still requires the core lock.
+ */
+const atomic_bool *probex_tcp_reset_flag(void);
 
 /** Start pending session cleanup and release an outstanding local TX slot.
  * @return True if a disconnect was consumed; flush RX after protocol reset to admit new clients.
