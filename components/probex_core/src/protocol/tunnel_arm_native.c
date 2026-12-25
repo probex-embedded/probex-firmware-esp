@@ -18,7 +18,10 @@
 enum {
     ARM_NATIVE_CAPS, ARM_NATIVE_SNAPSHOT, ARM_NATIVE_HALT, ARM_NATIVE_RESUME,
     ARM_NATIVE_STEP, ARM_NATIVE_WAIT, ARM_NATIVE_INVENTORY, ARM_NATIVE_INSTALL,
-    ARM_NATIVE_REMOVE, ARM_NATIVE_RESULT,
+    ARM_NATIVE_REMOVE, ARM_NATIVE_RESULT, ARM_NATIVE_STEP_REGS,
+    ARM_NATIVE_APV2, ARM_NATIVE_READ_REGS,
+    ARM_NATIVE_APV2_SIZE = 24U,
+    ARM_NATIVE_REG_COUNT = 17U, ARM_NATIVE_REG_BYTES = ARM_NATIVE_REG_COUNT * 4U,
     ARM_NATIVE_HEADER_SIZE = 16U, ARM_NATIVE_RECEIPT_SIZE = 32U,
     ARM_NATIVE_MAX_WAIT_MS = 20U, ARM_NATIVE_CORE_LIMIT = 8U,
     ARM_NATIVE_SWD_INSPECT_CLOCKS = 8000U, ARM_NATIVE_JTAG_INSPECT_CLOCKS = 16000U,
@@ -55,6 +58,7 @@ enum {
 #define DWT_FUNCTION_WRITE  0x000ffdafU
 
 typedef struct {
+    uint64_t route;
     uint32_t cpuid;
     uint32_t stop_id;
     uint32_t dhcsr;
@@ -78,6 +82,8 @@ typedef struct {
 } arm_native_point_t;
 
 typedef struct {
+    arm_dap_apv2_window_t window;
+    uint64_t route;
     uint32_t hz;
     uint32_t deadline;
     arm_native_core_t *core;
@@ -94,7 +100,7 @@ static uint32_t s_stop_sequence;
 static uint32_t s_token_watermark;
 static struct {
     uint32_t token;
-    uint8_t ap;
+    uint64_t route;
     uint8_t body[ARM_NATIVE_RECEIPT_SIZE];
 } s_last;
 
@@ -109,7 +115,7 @@ void tunnel_arm_native_registers_changed(uint8_t ap)
 {
     for (unsigned i = 0U; i < ARM_NATIVE_CORE_LIMIT; ++i) {
         arm_native_core_t *const core = &s_cores[i];
-        if (core->cpuid != 0U && core->ap == ap) {
+        if (core->cpuid != 0U && core->route == ap) {
             core->stop_id = 0U;
             core->pc_valid = false;
             return;
@@ -130,12 +136,18 @@ static bool in_budget(const arm_native_access_t *access)
     return (int32_t)(probex_pal_cycles32_now() - access->deadline) < 0;
 }
 
+/* APSEL occupies 0..255. A tagged APv2 key retains the full component
+ * address, including base zero, in the stop and mutation caches. */
+#define APV2_TAG (UINT64_C(1) << 63U)
+
 static probex_status_t word(const arm_native_access_t *access, uint32_t address, uint32_t *value, bool write)
 {
     if (probex_transport_protocol_reset_pending())
         return PROBER_STATUS_CANCELLED;
     if (!probex_board_voltage_matched_for_debug())
         return PROBER_STATUS_SAFETY_INTERLOCK;
+    if (access->route & APV2_TAG)
+        return arm_dap_apv2_word(&access->window, address, value, write);
     uint8_t data[4];
     if (write)
         probex_store_le32(data, *value);
@@ -205,7 +217,7 @@ static probex_status_t select_core(arm_native_access_t *access)
         if (core->cpuid == 0U) {
             if (unused == NULL)
                 unused = core;
-        } else if (core->ap == access->ap) {
+        } else if (core->route == access->route) {
             if (core->cpuid != cpuid)
                 return PROBER_STATUS_RESOURCE_CONFLICT;
             access->core = core;
@@ -215,6 +227,7 @@ static probex_status_t select_core(arm_native_access_t *access)
     if (unused == NULL)
         return PROBER_STATUS_OVERFLOW;
     unused->cpuid = cpuid;
+    unused->route = access->route;
     unused->ap = access->ap;
     access->core = unused;
     return PROBER_STATUS_OK;
@@ -260,7 +273,7 @@ static probex_status_t observe(arm_native_access_t *access, uint32_t dhcsr, bool
         core->scratch_dirty = false;
         core->point_dirty = false;
         for (unsigned i = 0; i < ARM_NATIVE_POINT_LIMIT; ++i) {
-            if (s_points[i].id != 0U && s_points[i].ap == access->ap)
+            if (!(access->route & APV2_TAG) && s_points[i].id != 0U && s_points[i].ap == access->ap)
                 s_points[i].id = 0U;
         }
     }
@@ -290,7 +303,7 @@ static probex_status_t poll_core(arm_native_access_t *access, bool capture)
     return status == PROBER_STATUS_OK ? observe(access, dhcsr, capture) : status;
 }
 
-static probex_status_t capture_stop(arm_native_access_t *access)
+static probex_status_t arm_capture_stop(arm_native_access_t *access)
 {
     const arm_native_core_t *const core = access->core;
     return (core->dhcsr & (S_HALT | S_REGRDY)) == (S_HALT | S_REGRDY) &&
@@ -305,7 +318,7 @@ static probex_status_t control(arm_native_access_t *access, uint8_t action, uint
     if (core->scratch_dirty || core->point_dirty || (expected_stop != 0U && expected_stop != core->stop_id))
         return PROBER_STATUS_RESOURCE_CONFLICT;
     if (action == ARM_NATIVE_HALT && halted)
-        return capture ? capture_stop(access) : PROBER_STATUS_OK;
+        return capture ? arm_capture_stop(access) : PROBER_STATUS_OK;
     if (action == ARM_NATIVE_RESUME && !halted && expected_stop == 0U)
         return PROBER_STATUS_OK;
     if (action != ARM_NATIVE_HALT && !halted)
@@ -361,6 +374,90 @@ static probex_status_t control(arm_native_access_t *access, uint8_t action, uint
         }
     } while (in_budget(access));
     return PROBER_STATUS_TIMEOUT;
+}
+
+/* DCRDR is shared scratch. Restore it only if the target is still
+ * halted and the last register transfer completed. */
+static probex_status_t capture_snapshot(arm_native_access_t *access, uint8_t *out)
+{
+    arm_native_core_t *const core = access->core;
+    const uint32_t ready = S_HALT | S_REGRDY;
+    uint32_t saved = 0U;
+    probex_status_t status = read_word(access, DCRDR, &saved);
+    if (status != PROBER_STATUS_OK)
+        return status;
+    bool restore_safe = true;
+    for (uint32_t reg = 0U; reg < ARM_NATIVE_REG_COUNT; ++reg) {
+        if (!in_budget(access)) {
+            if (reg == 0U)
+                return PROBER_STATUS_TIMEOUT;
+            status = PROBER_STATUS_TIMEOUT;
+            break;
+        }
+        restore_safe = false;
+        status = write_word(access, DCRSR, reg);
+        if (status != PROBER_STATUS_OK)
+            break;
+        uint32_t dhcsr = 0U;
+        do {
+            status = read_word(access, DHCSR, &dhcsr);
+        } while (status == PROBER_STATUS_OK && (dhcsr & (ready | S_RESET_ST)) == S_HALT &&
+                 in_budget(access));
+        if (status != PROBER_STATUS_OK)
+            break;
+        if ((dhcsr & (S_RESET_ST | S_HALT)) != S_HALT) {
+            access->flags &= (uint8_t)~ARM_FLAG_CORE_VALID;
+            core->stop_id = 0U;
+            status = PROBER_STATUS_INVALID_STATE;
+            break;
+        }
+        if (!(dhcsr & S_REGRDY)) {
+            status = PROBER_STATUS_TIMEOUT;
+            break;
+        }
+        restore_safe = true;
+        uint32_t value = 0U;
+        status = read_word(access, DCRDR, &value);
+        if (status != PROBER_STATUS_OK)
+            break;
+        probex_store_le32(out + 4U * reg, value);
+    }
+    set_cleanup(access, restore_safe ? write_word(access, DCRDR, saved) : PROBER_STATUS_INVALID_STATE);
+    if (access->cleanup != PROBER_STATUS_OK)
+        core->scratch_dirty = true;
+    if (status == PROBER_STATUS_OK && access->cleanup == PROBER_STATUS_OK) {
+        core->pc = probex_load_le32(out + 15U * 4U);
+        core->pc_valid = true;
+    }
+    return status;
+}
+
+/* Action 10 owns all extra work. Legacy STEP and PC-only receipts do
+ * not depend on the snapshot budget or register cleanup policy. */
+static probex_status_t step_registers(arm_native_access_t *access, uint32_t expected_stop, uint8_t *out)
+{
+    probex_status_t status = control(access, ARM_NATIVE_STEP, expected_stop, false);
+    if (status != PROBER_STATUS_OK)
+        return status;
+
+    arm_native_core_t *const core = access->core;
+    const uint32_t ready = S_HALT | S_REGRDY;
+    const uint32_t stop = core->stop_id;
+    if ((core->dhcsr & (ready | S_RESET_ST)) != ready || stop == 0U)
+        return PROBER_STATUS_INVALID_STATE;
+    /* Match the host's completed-step normalization, preserving C_MASKINTS. */
+    if ((core->dhcsr & 0x027f0005U) == (ready | C_DEBUGEN | C_STEP)) {
+        const uint32_t bits = C_DEBUGEN | C_HALT | (core->dhcsr & C_MASKINTS);
+        status = write_word(access, DHCSR, DBGKEY | bits);
+        if (status == PROBER_STATUS_OK)
+            status = poll_core(access, false);
+        if (status != PROBER_STATUS_OK)
+            return status;
+        if (core->stop_id != stop || (core->dhcsr & 0x0203000fU) != (ready | bits))
+            return PROBER_STATUS_INVALID_STATE;
+    }
+
+    return out ? capture_snapshot(access, out) : PROBER_STATUS_OK;
 }
 
 static unsigned fp_code_count(uint32_t fp_ctrl)
@@ -645,7 +742,7 @@ static bool valid_request(uint8_t action, uint16_t option, uint32_t token, uint3
                           const tunnel_frame_t *request)
 {
     const uint16_t length = request->body_length;
-    if (action == ARM_NATIVE_INSTALL) {
+    if (action == ARM_NATIVE_INSTALL && request->body[0] != ARM_NATIVE_APV2) {
         if (length != ARM_NATIVE_HEADER_SIZE + 4U || token == 0U || option != 0U)
             return false;
         const uint8_t kind = request->body[16];
@@ -654,7 +751,17 @@ static bool valid_request(uint8_t action, uint16_t option, uint32_t token, uint3
             (kind == ARM_POINT_EXECUTE ? size == 2U && (argument & 1U) == 0U :
              size != 0U && (size & (size - 1U)) == 0U && (argument & (size - 1U)) == 0U);
     }
-    if (length != ARM_NATIVE_HEADER_SIZE || action == ARM_NATIVE_CAPS || action > ARM_NATIVE_RESULT)
+    if (request->body[0] == ARM_NATIVE_APV2) {
+        if (length != ARM_NATIVE_APV2_SIZE)
+            return false;
+        const uint64_t base = probex_load_le64(request->body + ARM_NATIVE_HEADER_SIZE);
+        if ((base & 0xfffU) || (base >> 52U))
+            return false;
+        if (action == ARM_NATIVE_READ_REGS)
+            return !option && !token && !argument;
+        if (action > ARM_NATIVE_WAIT && action != ARM_NATIVE_STEP_REGS && action != ARM_NATIVE_RESULT)
+            return false;
+    } else if (length != ARM_NATIVE_HEADER_SIZE || action == ARM_NATIVE_CAPS || action > ARM_NATIVE_STEP_REGS)
         return false;
     switch (action) {
     case ARM_NATIVE_SNAPSHOT:
@@ -662,6 +769,7 @@ static bool valid_request(uint8_t action, uint16_t option, uint32_t token, uint3
         return token == 0U && option == 0U && argument == 0U;
     case ARM_NATIVE_HALT:
         return token != 0U && option <= ARM_NATIVE_MAX_WAIT_MS && argument == 0U;
+    case ARM_NATIVE_STEP_REGS:
     case ARM_NATIVE_STEP:
     case ARM_NATIVE_RESUME:
         return token != 0U && option <= ARM_NATIVE_MAX_WAIT_MS;
@@ -693,7 +801,7 @@ PROBER_DEBUG_RAMFUNC
 #endif
 uint32_t tunnel_arm_native_actions(void)
 {
-    return (1UL << (ARM_NATIVE_RESULT + 1U)) - 2U;
+    return (1UL << (ARM_NATIVE_APV2 + 1U)) - 2U;
 }
 
 probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
@@ -714,15 +822,18 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
     if (request->body_length < ARM_NATIVE_HEADER_SIZE)
         return finish(reply, PROBER_STATUS_LENGTH_MISMATCH);
     const uint8_t *const body = request->body;
-    const uint8_t action = body[0];
-    const uint8_t ap = body[1];
+    const bool apv2 = body[0] == ARM_NATIVE_APV2;
+    const uint8_t action = apv2 ? body[1] : body[0];
+    const uint8_t ap = apv2 ? 0U : body[1];
     const uint16_t option = probex_load_le16(body + 2U);
     const uint32_t hz = probex_load_le32(body + 4U);
     const uint32_t token = probex_load_le32(body + 8U);
     const uint32_t argument = probex_load_le32(body + 12U);
     if (!valid_request(action, option, token, argument, request))
         return finish(reply, PROBER_STATUS_INVALID_ARGUMENT);
-    if (tunnel_response_limit(session) < ARM_NATIVE_RECEIPT_SIZE)
+    const uint64_t route = apv2 ? APV2_TAG | probex_load_le64(body + ARM_NATIVE_HEADER_SIZE) : ap;
+    const bool snapshot = action == ARM_NATIVE_STEP_REGS || action == ARM_NATIVE_READ_REGS;
+    if (tunnel_response_limit(session) < ARM_NATIVE_RECEIPT_SIZE + (snapshot ? ARM_NATIVE_REG_BYTES : 0U))
         return finish(reply, PROBER_STATUS_OVERFLOW);
 
     const debug_transport_status_t transport = debug_transport_get_status();
@@ -734,7 +845,7 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
         s_nonce = session->nonce;
     }
     if (action == ARM_NATIVE_RESULT) {
-        if (s_last.token != token || s_last.ap != ap)
+        if (s_last.token != token || s_last.route != route)
             return finish(reply, PROBER_STATUS_UNAVAILABLE);
         memcpy(reply->body, s_last.body, ARM_NATIVE_RECEIPT_SIZE);
         reply->body_length = ARM_NATIVE_RECEIPT_SIZE;
@@ -755,25 +866,56 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
     if (jtag && !arm_jtag_dap_in_idle())
         return finish(reply, PROBER_STATUS_INVALID_STATE);
 
-    const uint32_t budget_ms = native_budget_ms(action, option, hz, jtag);
+    uint32_t budget_ms = native_budget_ms(action, option, hz, jtag);
+    if (apv2 || snapshot) {
+        /* Reserve wire time separately from the control wait window. */
+        if (!hz)
+            return finish(reply, PROBER_STATUS_INVALID_ARGUMENT);
+        const uint32_t words = snapshot ? 68U : 16U;
+        const uint32_t clocks = apv2 ? ARM_DAP_BATCH_EXT_MEM_CLOCKS +
+            words * ARM_DAP_BATCH_REG_CLOCKS : words * ARM_DAP_BATCH_MEM_CLOCKS;
+        const uint32_t wire_ms = (uint32_t)(((uint64_t)clocks * 1000U + hz - 1U) / hz);
+        if (wire_ms > 500U)
+            return finish(reply, PROBER_STATUS_UNAVAILABLE);
+        budget_ms += wire_ms;
+    }
+    if (apv2) {
+        arm_dap_close_batch();
+        if (!jtag && (!probex_board_swd_prepare_clock(hz) || !probex_swd_start_sequence(hz)))
+            return finish(reply, PROBER_STATUS_UNAVAILABLE);
+    }
     arm_native_access_t access = {
+        .route = route,
         .hz = hz,
         .deadline = probex_pal_cycles32_now() + (probex_pal_cycles_hz() / 1000U) * budget_ms,
         .ap = ap,
     };
     uint32_t detail = 0U;
-    probex_status_t status = select_core(&access);
+    probex_status_t status = apv2 ? arm_dap_apv2_open(&access.window, jtag, route & ~APV2_TAG)
+                                 : PROBER_STATUS_OK;
+    if (status == PROBER_STATUS_OK)
+        status = select_core(&access);
     if (status == PROBER_STATUS_OK)
         status = poll_core(&access, false);
     if (status == PROBER_STATUS_OK) {
         switch (action) {
         case ARM_NATIVE_SNAPSHOT:
-            status = capture_stop(&access);
+            status = arm_capture_stop(&access);
             break;
         case ARM_NATIVE_HALT:
         case ARM_NATIVE_RESUME:
         case ARM_NATIVE_STEP:
-            status = control(&access, action, argument, true);
+            status = apv2 && action == ARM_NATIVE_STEP
+                ? step_registers(&access, argument, NULL) : control(&access, action, argument, true);
+            break;
+        case ARM_NATIVE_READ_REGS:
+            status = (access.core->dhcsr & (S_HALT | S_REGRDY)) == (S_HALT | S_REGRDY) &&
+                     !access.core->scratch_dirty
+                ? capture_snapshot(&access, reply->body + ARM_NATIVE_RECEIPT_SIZE)
+                : PROBER_STATUS_INVALID_STATE;
+            break;
+        case ARM_NATIVE_STEP_REGS:
+            status = step_registers(&access, argument, reply->body + ARM_NATIVE_RECEIPT_SIZE);
             break;
         case ARM_NATIVE_WAIT:
             while ((access.core->stop_id == 0U || access.core->stop_id == argument) && in_budget(&access)) {
@@ -783,7 +925,7 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
             }
             if (status == PROBER_STATUS_OK) {
                 status = access.core->stop_id != 0U && access.core->stop_id != argument
-                    ? capture_stop(&access) : PROBER_STATUS_TIMEOUT;
+                    ? arm_capture_stop(&access) : PROBER_STATUS_TIMEOUT;
             }
             break;
         case ARM_NATIVE_INVENTORY:
@@ -799,7 +941,12 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
             break;
         }
     }
-    arm_dap_close_batch();
+    if (apv2)
+        set_cleanup(&access, arm_dap_apv2_close(&access.window));
+    if (apv2 && !jtag)
+        probex_swd_stop();
+    else
+        arm_dap_close_batch();
 
     uint8_t *const response = reply->body;
     memset(response, 0, ARM_NATIVE_RECEIPT_SIZE);
@@ -821,10 +968,12 @@ probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
     }
     probex_store_le32(response + 28U, detail);
     reply->body_length = ARM_NATIVE_RECEIPT_SIZE;
+    if (snapshot && status == PROBER_STATUS_OK && access.cleanup == PROBER_STATUS_OK)
+        reply->body_length += ARM_NATIVE_REG_BYTES;
     if (token != 0U) {
         s_token_watermark = token;
         s_last.token = token;
-        s_last.ap = ap;
+        s_last.route = route;
         memcpy(s_last.body, response, ARM_NATIVE_RECEIPT_SIZE);
     }
     return PROBER_STATUS_OK;

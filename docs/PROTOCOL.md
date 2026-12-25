@@ -127,3 +127,13 @@ Connect to the native USB Serial/JTAG port (`115200` baud / `idf.py monitor`):
 
 TCP port `7799` transmits **unencrypted, unauthenticated** ProbeX frames. Do not
 expose it to untrusted networks or forward it over the internet.
+
+### Register snapshots and APv2 core operations
+
+Builds with native Arm debug advertise `0x00000FFE`. Operation 12 is nested under action 11 and has no separate capability bit.
+
+Native command 0x0E advertises APv2 core operations with action bit 11. Its 24-byte body is [11, operation, wait_ms:u16, hz:u32, token:u32, argument:u32, base:u64], little endian. Supply the active DP’s 4 KiB aligned component base below 2^52. Operations use the original token and argument rules for status (1), halt (2), resume (3), step (4), wait (5), result (9) and step with registers (10). Operation 12 reads R0–R15 and xPSR from a halted core with wait, token and argument zero. Replies identify the inner operation. Both register operations use the snapshot layout below. RESULT requires the original base and token.
+
+Each request selects and validates the MEM-AP, preserves CSW security attributes, and restores a changed CSW on exit. Reserve (27 + 4 × N) × 512 clocks, with N = 68 for register snapshots and 16 otherwise. If the reservation exceeds 500 ms, the response would not fit, or capability bit 11 is absent, choose explicit APv2 transfers before execution. Breakpoints and mixed register writes retain their existing paths.
+
+Native command 0x0E action 10 (capability bit 10) steps once and returns a stopped register snapshot. Its request uses the STEP header and a new nonzero mutation token. On success the 32-byte receipt is followed by 17 little-endian 32-bit words (R0–R15, xPSR). A failure or cleanup error returns only the receipt. RESULT retrieves only the receipt, never the register block. Do not retry the step after an ambiguous response. Fall back to STEP and a register read only before issuing action 10.
