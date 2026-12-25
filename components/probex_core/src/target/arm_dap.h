@@ -31,6 +31,17 @@ typedef struct arm_dap_batch_result {
     bool continued;
 } arm_dap_batch_result_t;
 
+/** One exclusive, request-local ADIv6 window. Close even after a failed open. */
+typedef struct {
+    uint32_t saved_csw;
+    bool jtag, overrun, restore;
+} arm_dap_apv2_window_t;
+
+probex_status_t arm_dap_apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint64_t base);
+probex_status_t arm_dap_apv2_word(const arm_dap_apv2_window_t *window, uint32_t address,
+                                  uint32_t *value, bool write);
+probex_status_t arm_dap_apv2_close(arm_dap_apv2_window_t *window);
+
 /** Extended MEM-AP access with an architecture selector and byte address. */
 typedef struct arm_dap_extended_mem {
     uint64_t ap;

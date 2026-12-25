@@ -387,6 +387,72 @@ static bool batch_mem_data(batch_access_t *access, uint32_t words[2], bool wide,
     return batch_word(access, request, &words[1]) && batch_complete_ap(access, &words[1]);
 }
 
+/* Only the owner may touch SELECT/CSW between open and close. Keep
+ * CSW protection attributes from the target or its DFP security view. */
+probex_status_t arm_dap_apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint64_t base)
+{
+    *window = (arm_dap_apv2_window_t){.jtag = jtag};
+    if ((base & 0xfffU) || (base >> 52U))
+        return PROBER_STATUS_INVALID_ARGUMENT;
+    batch_access_t access = {.jtag = jtag};
+    uint32_t id = 0U, cfg = 0U;
+    if (!batch_apv2_select(&access, base | 0xdf0U) || !batch_read_swd_timing(&access) ||
+        !batch_word(&access, AP_IDR_R, &id) || !batch_complete_ap(&access, &id) ||
+        !batch_word(&access, AP_CFG_R, &cfg) || !batch_complete_ap(&access, &cfg) ||
+        !batch_check_status(&access))
+        return access.status;
+    if (((id >> 13U) & 15U) != 8U || (id & 0x1f00U) || (cfg & 1U))
+        return PROBER_STATUS_UNAVAILABLE;
+
+    window->overrun = access.swd_overrun;
+    uint32_t csw = 0U;
+    if (!batch_write(&access, DP_SELECT_W, (uint32_t)base | 0xd00U) ||
+        !batch_word(&access, AP_CSW_R, &csw) || !batch_complete_ap(&access, &csw) ||
+        !batch_check_status(&access))
+        return access.status;
+    if (!(csw & 0x40U))
+        return PROBER_STATUS_UNAVAILABLE;
+    window->saved_csw = csw;
+    const uint32_t mask = 0xf37U;
+    if ((csw & mask) != 2U) {
+        window->restore = true;
+        if (!batch_write(&access, AP_CSW_W, (csw & ~mask) | 2U) ||
+            !batch_word(&access, AP_CSW_R, &csw) || !batch_complete_ap(&access, &csw) ||
+            !batch_check_status(&access))
+            return access.status;
+        if ((csw & mask) != 2U)
+            return PROBER_STATUS_UNAVAILABLE;
+    }
+    if ((cfg & AP_CFG_LONG_ADDRESS) && !batch_write(&access, AP_TAR_HIGH_W, 0U))
+        return access.status;
+    return PROBER_STATUS_OK;
+}
+
+probex_status_t arm_dap_apv2_word(const arm_dap_apv2_window_t *window, uint32_t address,
+                                  uint32_t *value, bool write)
+{
+    batch_access_t access = {.jtag = window->jtag, .swd_overrun = window->overrun};
+    uint32_t data = write ? *value : 0U;
+    if (!batch_write(&access, AP_TAR_W, address) ||
+        !batch_word(&access, write ? AP_DRW_W : AP_DRW_R, &data) ||
+        !batch_complete_ap(&access, &data) || !batch_check_status(&access))
+        return access.status;
+    if (!write)
+        *value = data;
+    return PROBER_STATUS_OK;
+}
+
+probex_status_t arm_dap_apv2_close(arm_dap_apv2_window_t *window)
+{
+    if (!window->restore)
+        return PROBER_STATUS_OK;
+    batch_access_t access = {.jtag = window->jtag, .swd_overrun = window->overrun};
+    window->restore = false;
+    if (!batch_restore_csw(&access, window->saved_csw) || !batch_check_status(&access))
+        return access.status;
+    return PROBER_STATUS_OK;
+}
+
 probex_status_t arm_dap_batch_extended_mem(bool jtag, const arm_dap_extended_mem_t *request, uint64_t *value)
 {
     batch_access_t access = {.jtag = jtag};
