@@ -893,16 +893,21 @@ probex_status_t trv_handle_periodic_memory_region_dump(const tunnel_frame_t *req
         period_us == 5U && region_count == 1U && stream_access_size == 4U && sample_bytes == 4U &&
         sample_count > 1U && sample_count <= negotiated_samples && sample_count <= maximum_per_frame;
     bool fits_fixed_word = false;
+    bool require_fixed_word = false;
 #ifdef PROBEX_JTAG_FIXED_WORD_CAPTURE
 #ifdef PROBEX_JTAG_FIXED_STREAM
+    const probex_paced_stream_t *const scanner = probex_board_info()->paced_stream;
     const bool fixed_interval = riscv_debug_fixed_clocks(period_us) != 0U;
-    /* A requested word cadence must be representable by the PLB scanner.
-     * Validate before activating either a finite dump or a continuous watch. */
-    const bool require_fixed_word = period_us != 0U && transport.configured &&
+    /* A valid fixed scan takes priority. Reject short and off-grid periods
+     * before starting a stream, but let long periods use ordinary SBA. */
+    if (scanner != NULL && scanner->start_fixed != NULL && transport.configured &&
         transport.type == DEBUG_TRANSPORT_JTAG_GPIO && region_count == 1U &&
-        stream_access_size == 4U && sample_bytes == 4U;
-    if (require_fixed_word && !fixed_interval) {
-        return trv_reply_status(reply, request->opcode, PROBER_STATUS_INVALID_ARGUMENT);
+        stream_access_size == 4U && sample_bytes == 4U) {
+        if (!fixed_interval && period_us != 0U &&
+            !probex_board_jtag_capture_period_too_long(transport.clock_hz, period_us)) {
+            return trv_reply_status(reply, request->opcode, PROBER_STATUS_INVALID_ARGUMENT);
+        }
+        require_fixed_word = fixed_interval;
     }
     fits_fixed_word = fixed_interval &&
 #else
@@ -997,7 +1002,7 @@ probex_status_t trv_handle_periodic_memory_region_dump(const tunnel_frame_t *req
             status = riscv_debug_paced_word_start(
                 g_trv_periodic_region_stream.regions[0].address, period_us, sample_count, frame);
         }
-        if (status == PROBER_STATUS_UNAVAILABLE && paced->start_set != NULL) {
+        if (status == PROBER_STATUS_UNAVAILABLE && !require_fixed_word && paced->start_set != NULL) {
             /* Bound the time before a reply on long periods. */
             if (period_us != 0U) {
                 const uint32_t limit = MAX(1U, 100000U / period_us);
@@ -1021,14 +1026,11 @@ probex_status_t trv_handle_periodic_memory_region_dump(const tunnel_frame_t *req
             return trv_reply_status(reply, request->opcode, status);
         }
     }
-#ifdef PROBEX_JTAG_FIXED_STREAM
-    /* A single sample has no interval. Longer requests need a working
-     * stream or a complete buffered capture, never a scalar retry. */
+    /* Do not hide a fixed-stream startup failure with slower reads. */
     if (require_fixed_word && sample_count != 1U && !fits_fixed_word) {
         g_trv_periodic_region_stream.active = false;
         return trv_reply_status(reply, request->opcode, PROBER_STATUS_UNAVAILABLE);
     }
-#endif
     return emit_periodic_memory_region_dump_chunk(reply);
 }
 

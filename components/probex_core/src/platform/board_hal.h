@@ -416,9 +416,15 @@ bool probex_wire_jtag_capture_fixed_words(const struct debug_transport_dmi_strea
  * @param[in] hz Bound TCK frequency in Hz.
  * @param[in] idle Minimum additional idle, including DTM backoff.
  * @param[in] period_us Requested interval in microseconds, zero for maximum speed.
- * @return TCK periods per sample or zero if the request needs the software sampler.
+ * @return TCK periods per sample or zero if the scanner cannot represent this interval.
  */
 unsigned probex_board_jtag_capture_clocks(unsigned hz, unsigned idle, unsigned period_us);
+/** The optional PLB stream has a 3000 us descriptor limit and an 8192 TCK
+ * counter. Only long intervals may use the region sampler in its place. */
+static inline bool probex_board_jtag_capture_period_too_long(uint32_t hz, uint32_t period_us)
+{
+    return period_us > 3000U || (uint64_t)hz * period_us > 8192ULL * 1000000U;
+}
 /** Capture repeated sets of 32-bit words using read-on-data without read-on-address.
  * @param[in] stream Bound JTAG stream.
  * @param[in] addresses Word addresses in sample order.
