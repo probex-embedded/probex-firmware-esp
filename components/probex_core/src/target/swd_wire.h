@@ -19,13 +19,13 @@
 /* Implemented by each board's SWD timing engine. */
 bool swd_wire_phase(unsigned period, unsigned clocks, bool drive, uint32_t tx,
                     uint32_t *capture, uint32_t *prefix);
-/* Drive the 8-bit header (optionally prefixed by one idle bit), then release
+/* Drive the 8-bit header (optionally prefixed by up to two idle bits), then release
  * SWDIO for 4 or 5 clocks. Capture includes the turnaround before ACK. */
 bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
                       unsigned rx_bits, uint32_t *capture);
 
 bool swd_wire_packet(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
-                     unsigned idle, bool lead_idle);
+                     unsigned idle, unsigned lead_idle);
 bool swd_wire_packet_retry(unsigned period, uint8_t request, uint32_t *data, uint8_t *ack,
                            unsigned idle, bool lead_idle);
 bool swd_wire_select_sequence(unsigned period);

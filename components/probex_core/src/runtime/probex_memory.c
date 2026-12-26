@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "probex_memory.h"
+#include "probex_pal.h"
 
 #include <stdint.h>
 
@@ -11,6 +12,7 @@
  * Preserves word-aligned burst behavior when both buffers share 4-byte
  * alignment while remaining safe on unaligned byte spans.
  */
+PROBER_DEBUG_RAMFUNC
 void *probex_memcpy(void *destination, const void *source, size_t length)
 {
     uint8_t *dst = (uint8_t *)destination;

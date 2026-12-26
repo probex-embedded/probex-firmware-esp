@@ -12,6 +12,7 @@
 #include "lwip/tcpip.h"
 #include "mdns_service.h"
 #include "probex_pal.h"
+#include "probex_stream.h"
 #include "probex_transport.h"
 #include "probex_watchdog.h"
 #include "sdkconfig.h"
@@ -19,6 +20,7 @@
 #include "status_led.h"
 #include "tcp_server.h"
 #include "tunnel_spi.h"
+#include "tunnel_arm.h"
 #include "wifi_prov.h"
 
 extern void probex_esp_transport_init(void);
@@ -64,14 +66,27 @@ static void probex_engine_task(void *arg)
     ESP_LOGI(TAG, "ProbeX engine running (core %d, CPU %lu MHz, profiles: RV-JTAG/cJTAG/Arm-SWD/Arm-JTAG/WCH-SDI/RVSWD/SPI/GPIO)",
              xPortGetCoreID(), (unsigned long)(probex_pal_cycles_hz() / 1000000U));
 
+    TickType_t last_yield = xTaskGetTickCount();
     for (;;) {
         const bool busy = probex_service_transports();
         probex_protocol_engine_poll(NULL);
         probex_spi_poll();
         probex_board_poll(false);
         probex_watchdog_progress();
-        if (!busy && !tunnel_spi_deferred()) {
-            probex_esp_transport_wait(10U);
+        if (tunnel_arm_sample_poll()) {
+            /* Continuous acquisition must also let the idle watchdog run. */
+            const TickType_t now = xTaskGetTickCount();
+            if (now - last_yield >= pdMS_TO_TICKS(1000)) {
+                last_yield = now;
+                vTaskDelay(1);
+            }
+        } else if (!busy && !tunnel_spi_deferred()) {
+            /* Service queued stream TX immediately. Empty subscriptions sleep
+             * for one tick and can still be woken by a stop request. */
+            if (!probex_stream_is_active())
+                probex_esp_transport_wait(10U);
+            else if (probex_transport_tx_ready())
+                probex_esp_transport_wait(1U);
         }
     }
 }

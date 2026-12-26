@@ -346,11 +346,13 @@ static bool batch_apv2_select(batch_access_t *access, uint64_t address)
     return batch_write(access, DP_SELECT_W, (uint32_t)address & ~15U);
 }
 
-probex_status_t arm_dap_batch_apv2(bool jtag, bool read, uint64_t address, uint32_t *value, uint8_t *ack)
+probex_status_t arm_dap_batch_apv2(bool jtag, bool read, bool selected, uint64_t address, uint32_t *value, uint8_t *ack)
 {
     batch_access_t access = {.jtag = jtag};
     const uint8_t request = (read ? 3U : 1U) | (address & 0x0cU);
-    const bool success = batch_apv2_select(&access, address) && batch_read_swd_timing(&access) &&
+    const bool reuse = selected && read && !jtag;
+    const bool success = (reuse || batch_apv2_select(&access, address)) &&
+        batch_read_swd_timing(&access) &&
         batch_word(&access, request, value) &&
         batch_complete_ap(&access, value) && batch_check_status(&access);
     *ack = access.ack;
@@ -605,6 +607,7 @@ probex_status_t arm_dap_batch_select_target(uint32_t targetsel, bool wake, uint6
     return PROBER_STATUS_OK;
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool dap_word(uint8_t request, uint32_t *value)
 {
     uint8_t ack = 0U;
@@ -691,9 +694,8 @@ static bool mem_ap_configure(uint8_t ap, bool increment)
     return desired == csw || dap_write(AP_CSW_W, desired);
 }
 
-#ifdef PROBEX_ENABLE_ARM_STRICT_DUMP
+/* Both posted reads and writes pass through here within a TAR window. */
 PROBER_DEBUG_RAMFUNC
-#endif
 static bool dap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
 {
     if (probex_board_info()->swd_burst_irq_safe) {
@@ -715,6 +717,7 @@ static inline unsigned mem_ap_burst_words(uint32_t hz)
     return hz < 1000000U ? 0U : MIN(MEM_AP_BURST_WORDS, hz / 625000U);
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool mem_ap_read_words(uint32_t address, unsigned words, uint8_t *data, unsigned burst_words, bool rtt)
 {
     if ((rtt || probex_board_info()->arm_mem_burst_all_rates) && probex_swd_rtt_read_burst != NULL && words != 0U) {
@@ -750,6 +753,7 @@ static bool mem_ap_read_words(uint32_t address, unsigned words, uint8_t *data, u
     return true;
 }
 
+PROBER_DEBUG_RAMFUNC
 static bool mem_ap_write_words(unsigned words, const uint8_t *data, unsigned burst_words)
 {
     /* The all-rate backend stages even unaligned USB data in its own DMA
@@ -792,8 +796,23 @@ bool arm_dap_read_batch_matches(uint32_t hz, uint8_t ap)
     return s_mem_ap_open && !s_window_active && !s_mem_ap_write && s_mem_ap_hz == hz && s_mem_ap == ap;
 }
 
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+/* Only the engine task owns this posted-read pipeline. */
+static bool s_sample_dedic;
+static void sample_release(void)
+{
+    if (s_sample_dedic) {
+        probex_swd_sample_release();
+        s_sample_dedic = false;
+    }
+}
+#else
+static inline void sample_release(void) {}
+#endif
+
 static bool close_swd_batch(void (*release)(void))
 {
+    sample_release();
     if (!s_mem_ap_open)
         return true;
     bool restored = true;
@@ -801,6 +820,13 @@ static bool close_swd_batch(void (*release)(void))
         uint32_t status;
         restored = dap_write(DP_SELECT_W, s_mem_ap_select) && dap_write(AP_CSW_W, s_saved_rp2350_csw) &&
                    dap_read_pair(DP_RDBUFF_R, DP_CTRL_STAT_R, &status) && !(status & DP_STICKY_ERRORS);
+#if defined(ESP_PLATFORM)
+        /* TCP disconnect can cancel dap_word even during cleanup. Keep the
+         * AP and saved CSW until engine reset consumes the cancellation
+         * and calls arm_dap_close_batch again, before admitting a client. */
+        if (!restored && probex_transport_protocol_reset_pending())
+            return false;
+#endif
         s_saved_rp2350_csw = 0U;
     }
 #if !defined(ESP_PLATFORM)
@@ -1000,6 +1026,7 @@ probex_status_t arm_dap_sample_flush(uint8_t data[4])
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_flush(data);
+    sample_release();
     uint32_t value, ctrl_stat;
     if (!dap_word(DP_RDBUFF_R, &value) ||
         !dap_word(DP_CTRL_STAT_R, &ctrl_stat) || (ctrl_stat & 0xb2U))
@@ -1013,6 +1040,18 @@ probex_status_t arm_dap_sample_post(uint8_t *previous)
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_post(previous);
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* Switch only at the first DRW. A declined handoff keeps the whole
+     * group on SPI2. Never replay a failed posted read. */
+    if (!previous && s_mem_ap_hz == 20000000U && !s_sample_dedic)
+        s_sample_dedic = probex_swd_sample_acquire();
+    if (s_sample_dedic) {
+        if (probex_swd_sample_post(previous))
+            return PROBER_STATUS_OK;
+        sample_release();
+        return swd_fault();
+    }
+#endif
     uint32_t value;
     const bool ok = s_mem_ap_hz >= MEM_AP_FAST_SWD_MIN_HZ
         ? dap_burst(1U, NULL, (uint8_t *)&value)
@@ -1028,6 +1067,7 @@ probex_status_t arm_dap_sample_end(uint8_t ap, bool park)
 {
     if (arm_jtag_selected())
         return arm_jtag_sample_end(ap);
+    sample_release();
     uint32_t value;
     /* Finish the posted CSW restore before releasing the SWD pins. */
     const bool restored = mem_ap_configure(ap, true) && dap_word(DP_RDBUFF_R, &value) &&
@@ -1039,6 +1079,7 @@ probex_status_t arm_dap_sample_end(uint8_t ap, bool park)
     return restored ? PROBER_STATUS_OK : swd_fault();
 }
 
+PROBER_DEBUG_RAMFUNC
 static __attribute__((optimize("Os")))
 probex_status_t dap_memory(uint32_t hz, uint8_t ap, uint32_t address, unsigned words,
                                   const uint8_t *write_data, uint8_t *read_data, bool keep_open,
