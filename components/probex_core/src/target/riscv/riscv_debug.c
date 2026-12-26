@@ -279,6 +279,7 @@ probex_status_t riscv_debug_paced_set_start(const riscv_debug_sample_region_t *r
         (g_rd_debug.info.capabilities & RISCV_DEBUG_CAP_MEMORY_SBA) == 0U)
         return PROBER_STATUS_UNAVAILABLE;
 
+    bool window = region_count == 1U;
     uint32_t burst_widths = 0U;
     for (uint8_t i = 0U; i < region_count; ++i) {
         const uint8_t width = regions[i].access_size;
@@ -296,7 +297,12 @@ probex_status_t riscv_debug_paced_set_start(const riscv_debug_sample_region_t *r
         s_paced_set.regions[i].config = ((uint32_t)rd_sbaccess_encoding(width) << SBCS_SBACCESS_SHIFT) | SBCS_SBREADONADDR;
         s_paced_set.regions[i].width = width;
         s_paced_set.regions[i].words = (uint16_t)words;
-        s_paced_set.regions[i].burst = width <= 4U && words >= 5U;
+        /* Both fast paths rewind only SBADDRESS0. On a wider bus the
+         * increment after the last read must not carry into SBADDRESS1. */
+        const bool increment = width <= 4U &&
+            (g_rd_debug.info.sbasize <= 32U || length <= UINT32_MAX - address);
+        window = window && increment && words > 1U;
+        s_paced_set.regions[i].burst = increment && words >= 5U;
         if (s_paced_set.regions[i].burst)
             burst_widths |= width;
     }
@@ -305,7 +311,6 @@ probex_status_t riscv_debug_paced_set_start(const riscv_debug_sample_region_t *r
     s_paced_generation = transport.generation;
     s_paced_width = regions[0].access_size;
     probex_status_t status = PROBER_STATUS_OK;
-    bool window = region_count == 1U && s_paced_width <= 4U && s_paced_set.regions[0].words > 1U;
     if (window) {
         status = rd_configure_sba(s_paced_width, false, true, true);
         if (status == PROBER_STATUS_UNAVAILABLE) {
