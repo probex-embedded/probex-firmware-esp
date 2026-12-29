@@ -65,7 +65,7 @@ Supported debug clock steps:
 
 ### SEGGER RTT push over SWD
 
-Arm tunnel `0x03` v1.2 adds opcode `0x10` for one up-channel. One-shot up/down transfers still use `0x08`. All fields below are little-endian.
+Arm tunnel `0x03` v1.2 adds opcode `0x10` for one up-channel. The subscription uses SWD APSEL only. Use one-shot up/down transfers (`0x08`) for APv2. All fields below are little-endian.
 
 - Start with a 16-byte body `<IIHBBI` containing the word-aligned control block address, SWD clock in Hz, maximum data bytes per frame (1 to negotiated body limit minus 12, up to 4080 on C6), AP index, channel (0–15) and idle poll interval (1–1000 ms). Success returns an empty normal response.
 - Read pushes with the start tag, opcode `0x10` and flags `0x0B`. The prefix `<HHII` contains byte count, zero, sampled WrOff and updated RdOff, followed by the bytes. Empty polls send nothing. A terminal error has flags `0x07`, nonzero status and no body.
@@ -161,3 +161,15 @@ Native command 0x0E advertises APv2 core operations with action bit 11. Its 24-b
 Each request selects and validates the MEM-AP, preserves CSW security attributes, and restores a changed CSW on exit. Reserve (27 + 4 × N) × 512 clocks, with N = 68 for register snapshots and 16 otherwise. If the reservation exceeds 500 ms, the response would not fit, or capability bit 11 is absent, choose explicit APv2 transfers before execution. Breakpoints and mixed register writes retain their existing paths.
 
 Native command 0x0E action 10 (capability bit 10) steps once and returns a stopped register snapshot. Its request uses the STEP header and a new nonzero mutation token. On success the 32-byte receipt is followed by 17 little-endian 32-bit words (R0–R15, xPSR). A failure or cleanup error returns only the receipt. RESULT retrieves only the receipt, never the register block. Do not retry the step after an ambiguous response. Fall back to STEP and a register read only before issuing action 10.
+
+## Arm APv2 memory and RTT
+
+Use an attached, powered DPv3. JTAG requires JTAG-DP protocol v1 in Run-Test/Idle. Keep the selected DP and clock unchanged for the request. Component addresses are 4 KiB aligned and below 2^52. They select the MEM-AP independently of the target memory address.
+
+The empty Arm `GET_DFP_CAPS` query (0x0A) retains the v1 layout. Send a single byte `02` for v2. At offset 2 the little-endian 16-bit mask advertises SWD read/write in bits 0/1, JTAG read/write in bits 2/3, TAR high in bit 4 and SWD/JTAG RTT in bits 5/6. Check the matching bit before use. Older probes may reject the extended query.
+
+- For MEM_READ and MEM_WRITE (0x03 and 0x04), use AP zero and set byte 11 to 1. Append the little-endian 64-bit component base to the 12-byte header. Set byte 11 to 3 when appending an additional 32-bit target address high word. Write data follows the extended header. A failed write may already have changed memory. Never replay it.
+- For RTT (0x08), keep the direction in bit 7 and channel in bits 0–3. Set exactly one route bit in byte 11, 0x40 for SWD or 0x20 for JTAG. Use AP zero and append the same component base. Down data starts at byte 20. Do not substitute APSEL zero if the probe lacks support.
+- For register batches (0x09), require native action bits 11 and 12. Set bit 7 of the count and append the component base after the items. For native debug (0x0E), use action 11 as the APv2 envelope, put the actual action at byte 1 and the base at byte 16. Stop receipts and execution points are scoped to the component.
+
+Run `python3 tests/arm_native_contract.py` for offline SWD and JTAG checks. The fixture covers posted reads, 1 KiB TAR boundaries, ring wrap, route rejection and CSW restoration.

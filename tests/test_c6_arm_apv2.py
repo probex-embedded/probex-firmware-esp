@@ -20,19 +20,20 @@ typedef enum { PROBER_STATUS_OK, PROBER_STATUS_UNAVAILABLE, PROBER_STATUS_RESOUR
                PROBER_STATUS_OVERFLOW } probex_status_t;
 typedef struct { uint16_t body_length; uint8_t body[24]; } tunnel_frame_t;
 static uint64_t probex_load_le64(const uint8_t *p) { uint64_t x; memcpy(&x,p,8); return x; }
+static uint32_t probex_load_le32(const uint8_t *p) { uint32_t x; memcpy(&x,p,4); return x; }
 static uint16_t probex_load_le16(const uint8_t *p) { uint16_t x; memcpy(&x,p,2); return x; }
 """
     code += src[src.index("enum {"):src.index("static arm_native_point_t s_points")]
-    code += next(line for line in src.splitlines() if line.startswith("#define APV2_TAG")) + "\n"
+    code += next(line for line in (native.parent / "tunnel_arm_protocol.h").read_text().splitlines() if line.startswith("#define ARM_CORE_APV2_TAG")) + "\n"
     code += """
-static probex_status_t read_word(const arm_native_access_t *a, uint32_t addr, uint32_t *v) {
+static probex_status_t read_word(arm_native_access_t *a, uint32_t addr, uint32_t *v) {
     (void)a;
     assert(addr == CPUID);
     *v = 0x410fc240;
     return PROBER_STATUS_OK;
 }
 """
-    code += functions(native, "core_part", "select_core", "valid_request",
+    code += functions(native, "core_part", "star_mc1", "select_core", "valid_request",
                       "tunnel_arm_native_registers_changed")
     code += """
 int main(void) {
@@ -53,7 +54,7 @@ int main(void) {
     f.body[16] = 0;
     f.body[23] = 1;
     assert(!valid_request(ARM_NATIVE_STEP, 0, 7, 0, &f));
-    const uint64_t keys[] = {0, APV2_TAG, APV2_TAG | base, APV2_TAG | 0x9000};
+    const uint64_t keys[] = {0, ARM_CORE_APV2_TAG, ARM_CORE_APV2_TAG | base, ARM_CORE_APV2_TAG | 0x9000};
     for (unsigned i = 0; i < 4; ++i) {
         arm_native_access_t a = {.route = keys[i]};
         assert(select_core(&a) == PROBER_STATUS_OK);

@@ -39,6 +39,10 @@ bool arm_jtag_selected(void) {return false;}
 bool arm_jtag_active(void) {return false;}
 bool probex_swd_rate_supported(uint32_t hz) {return hz==20000000;}
 debug_transport_status_t debug_transport_get_status(void) {return (debug_transport_status_t){0};}
+probex_status_t arm_dap_block_begin(arm_dap_apv2_window_t *w,uint32_t hz,uint64_t base,bool rtt) {abort();}
+probex_status_t arm_dap_block_transfer(const arm_dap_apv2_window_t *w,uint64_t a,unsigned n,
+                                       const uint8_t *in,uint8_t *out) {abort();}
+probex_status_t arm_dap_block_end(arm_dap_apv2_window_t *w,probex_status_t status) {abort();}
 void arm_dap_close_batch(void) {closed++;}
 probex_status_t arm_dap_rtt_write_edge(uint32_t a,const uint8_t *p,unsigned n) {abort();}
 probex_status_t arm_dap_rtt_memory(uint32_t hz,uint8_t ap,uint32_t a,unsigned n,const uint8_t *w,uint8_t *r) {
@@ -134,7 +138,16 @@ int main(void) {
     assert(begin()==PROBER_STATUS_INVALID_ARGUMENT);
     body[12]=1;body[11]=128;
     assert(begin()==PROBER_STATUS_INVALID_ARGUMENT);
-    body[11]=0;
+    body[10]=0;
+    for(unsigned route=0x20;route<=0x60;route+=0x20) {
+        body[11]=route;
+        assert(begin()==PROBER_STATUS_INVALID_ARGUMENT);
+        start.opcode=ARM_OP_RTT;
+        assert(begin()==PROBER_STATUS_LENGTH_MISMATCH);
+        start.opcode=ARM_OP_RTT_STREAM;
+        assert(!reads && !writes && !probex_stream_is_active());
+    }
+    body[10]=1;body[11]=0;
     assert(!begin() && probex_stream_owns_debug_batch() && reads==2);
     assert(begin()==PROBER_STATUS_BUSY);
     blocked=true;

@@ -3,11 +3,26 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { unsigned nonce, limit; } probex_session_t;
-typedef struct { uint16_t body_length; uint8_t body[24]; } tunnel_frame_t;
-typedef struct { uint8_t opcode, status; uint16_t body_length; uint8_t body[100]; } tunnel_reply_t;
+typedef struct { unsigned nonce, limit; bool arm_memory_queued; } probex_session_t;
+typedef struct tunnel_frame { uint16_t body_length; uint8_t body[100]; uint8_t opcode, tunnel_id; } tunnel_frame_t;
+typedef struct tunnel_reply { uint8_t opcode, status; uint16_t body_length; uint8_t body[100]; } tunnel_reply_t;
 typedef struct { unsigned generation, clock_hz; bool configured; } debug_transport_status_t;
 
+#define PROBER_NONCACHEABLE_BSS(n)
+#define ARM_OP_RTT 8U
+#define ARM_OP_MEM_READ 3U
+#define ARM_OP_MEM_WRITE 4U
+#define ARM_DAP_MEMORY_BODY_SIZE 12U
+#define ARM_DAP_MEMORY_MAX_WORDS 2042U
+#define ARM_MEM_FLAG_APV2 1U
+#define ARM_MEM_FLAG_TAR_HIGH 2U
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define arm_dap_rtt_memory arm_dap_memory_legacy
+#define arm_dap_memory_legacy(hz, ap, addr, n, in, out) arm_dap_memory(hz, ap, addr, n, in, out, true)
+#define arm_dap_rtt_write_edge(addr, data, n) (assert(false), PROBER_STATUS_IO_FAULT)
+
+static uint8_t ram[2048];
+static uint32_t high;
 static bool mock_jtag, opened, fail_cleanup, cancelled, stream_active;
 static bool voltage_ok = true;
 static unsigned steps, ticks;
@@ -29,6 +44,10 @@ static const uint32_t initial_csw = 0x43800052U;
 #define arm_jtag_active() mock_jtag
 #define arm_jtag_dap_in_idle() mock_jtag
 #define arm_jtag_uses_protocol_v1() mock_jtag
+#define probex_swd_start(hz) probex_swd_start_sequence(hz)
+#define probex_swd_sequence(n, drive, bits, in) ((void)assert((n) == 8U && (drive) && !(bits) && !(in)))
+#define batch_safety() (cancelled ? PROBER_STATUS_CANCELLED : PROBER_STATUS_OK)
+#define MEM_AP_TAR_WINDOW_BYTES 1024U
 #define probex_swd_rate_supported(hz) ((hz) > 0)
 #define probex_board_swd_prepare_clock(hz) ((hz) > 0)
 #define arm_dap_close_batch() ((void)0)
@@ -71,6 +90,7 @@ static bool batch_word(batch_access_t *access, uint8_t request, uint32_t *value)
     else if (request == DP_RDBUFF_R) *value = posted;
     else {
         assert((((uint64_t)select_hi << 32) | (select_lo & ~0xfffU)) == base);
+        const uint32_t previous = posted;
         if ((select_lo & 0xfff) == 0xdf0) {
             assert(request == AP_IDR_R || request == AP_CFG_R);
             posted = request == AP_IDR_R ? 0x00010001 : AP_CFG_LONG_ADDRESS;
@@ -85,17 +105,25 @@ static bool batch_word(batch_access_t *access, uint8_t request, uint32_t *value)
                 }
                 csw = *value;
                 break;
-            case AP_TAR_HIGH_W: assert(*value == 0); break;
+            case AP_TAR_HIGH_W: high = *value; break;
+            case AP_TAR_HIGH_R: posted = high; break;
             case AP_TAR_W: tar = *value; break;
             case AP_DRW_W:
             case AP_DRW_R:
-                assert(csw == 0x43800042U);
-                posted = core_word(tar, request == AP_DRW_W, *value);
+                if (csw == 0x43800042U) {
+                    posted = core_word(tar, request == AP_DRW_W, *value);
+                } else {
+                    assert(csw == initial_csw && tar >= 0x20000000 && tar < 0x20000800);
+                    uint8_t *ptr = ram + (tar - 0x20000000);
+                    if (request == AP_DRW_W) probex_store_le32(ptr, *value);
+                    else posted = probex_load_le32(ptr);
+                    tar = (tar & ~1023U) | ((tar + 4) & 1023U);
+                }
                 break;
             default: assert(false);
             }
         }
-        if (mock_jtag) *value = posted;
+        if (request & 2U) *value = mock_jtag ? posted : previous;
     }
     return true;
 }
