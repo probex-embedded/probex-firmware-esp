@@ -24,8 +24,18 @@
 #define ARM_OP_SWJ_PINS            0x0DU
 #define ARM_OP_NATIVE_DEBUG        0x0EU
 #define ARM_OP_STRICT_DUMP          0x0FU
-#define ARM_OP_RTT_STREAM           0x10U
-#define ARM_OP_SAMPLE_STREAM        0x11U
+#define ARM_OP_SAMPLE_STREAM       0x10U
+#define ARM_OP_SWO                 0x11U
+/* Arm v1.4 request flags for 0x10 only. Responses keep standard frame flags. */
+#define ARM_STREAM_FLAG_CONTINUOUS 0x10U
+#define ARM_STREAM_FLAG_RTT        0x20U
+
+static inline bool arm_stream_push_start(const tunnel_frame_t *request)
+{
+    return request->tunnel_id == PROBER_TUNNEL_ARM && request->opcode == ARM_OP_SAMPLE_STREAM &&
+           request->body_length &&
+           (request->flags == ARM_STREAM_FLAG_CONTINUOUS || request->flags == ARM_STREAM_FLAG_RTT);
+}
 
 #ifdef PROBEX_ENABLE_ARM_NATIVE_DEBUG
 uint32_t tunnel_arm_native_actions(void);
@@ -57,7 +67,7 @@ void tunnel_arm_release_swj_pins(void);
 
 probex_status_t tunnel_arm_handle(probex_session_t *session, const tunnel_frame_t *request, tunnel_reply_t *reply);
 bool tunnel_arm_sample_poll(void);
-probex_status_t tunnel_arm_sample_handle(const probex_session_t *session, const tunnel_frame_t *request,
+probex_status_t tunnel_arm_stream_handle(const probex_session_t *session, const tunnel_frame_t *request,
                                          tunnel_reply_t *reply);
 probex_status_t tunnel_arm_periodic_dump_handle(const probex_session_t *session, const tunnel_frame_t *request,
                                                 tunnel_reply_t *reply);

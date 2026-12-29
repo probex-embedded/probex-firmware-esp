@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: BSD-3-Clause
+static uint32_t demcr, dwt[3];
+static unsigned function_reads;
 static uint32_t core_word(uint32_t address, bool write, uint32_t value)
 {
     switch (address) {
+    case DWT_CTRL: assert(!write); return 1U << 28;
+    case DEMCR:
+        if (write) demcr = value;
+        return demcr;
+    case DWT_COMP0: case DWT_COMP0 + 4: case DWT_COMP0 + 8: {
+        unsigned index = (address - DWT_COMP0) / 4;
+        if (write) dwt[index] = value;
+        else if (index == 2) ++function_reads;
+        return dwt[index];
+    }
     case CPUID: assert(!write); return 0x410fc240;
     case DHCSR:
         if (write) {
@@ -108,6 +120,49 @@ static void memory_and_rtt(void)
     csw = initial_csw;
 }
 
+static void watchpoint_receipt(void)
+{
+    tunnel_frame_t req = {.body_length = 28};
+    req.body[0] = ARM_NATIVE_APV2;
+    req.body[1] = ARM_NATIVE_INSTALL;
+    probex_store_le32(req.body + 4, 4000000);
+    probex_store_le32(req.body + 8, 9);
+    probex_store_le32(req.body + 12, 0x20001000);
+    probex_store_le64(req.body + 16, base);
+    req.body[24] = ARM_POINT_WRITE;
+    req.body[25] = 1;
+    req.body[26] = 4;
+    session.limit = 59;
+    assert(tunnel_arm_native_handle(&session, &req, &reply) == PROBER_STATUS_OVERFLOW);
+    assert(!dwt[2] && !demcr);
+    session.limit = 60;
+    assert(tunnel_arm_native_handle(&session, &req, &reply) == PROBER_STATUS_OK);
+    assert(reply.body_length == 60 && !reply.body[1] && !reply.body[2]);
+    assert(probex_load_le32(reply.body + 44) == 0x20001000 && dwt[0] == 0x20001000);
+    assert(probex_load_le32(reply.body + 48) == 2 && probex_load_le32(reply.body + 52) == 6);
+    uint8_t saved[60];
+    memcpy(saved, reply.body, sizeof(saved));
+    const unsigned before = function_reads;
+    req.body_length = 24;
+    req.body[1] = ARM_NATIVE_RESULT;
+    probex_store_le32(req.body + 4, 0);
+    probex_store_le32(req.body + 12, 0);
+    session.limit = 59;
+    assert(tunnel_arm_native_handle(&session, &req, &reply) == PROBER_STATUS_OVERFLOW);
+    session.limit = 100;
+    assert(tunnel_arm_native_handle(&session, &req, &reply) == PROBER_STATUS_OK);
+    assert(reply.body_length == 60 && !memcmp(saved, reply.body, 60) && function_reads == before);
+    for (unsigned i = 0; i < 60; ++i) printf("%02x", reply.body[i]);
+    puts("");
+    req.body[1] = ARM_NATIVE_REMOVE;
+    probex_store_le32(req.body + 4, 4000000);
+    probex_store_le32(req.body + 8, 10);
+    probex_store_le32(req.body + 12, 9);
+    assert(tunnel_arm_native_handle(&session, &req, &reply) == PROBER_STATUS_OK);
+    assert(reply.body_length == 32 && !reply.body[1] && !reply.body[2]);
+    assert(!dwt[0] && !dwt[1] && !dwt[2] && !demcr);
+}
+
 int main(void)
 {
     for (int mode = 0; mode < 2; ++mode) {
@@ -121,7 +176,7 @@ int main(void)
         steps = 0;
         memory_and_rtt();
         send_op(0, 0, 0, 0);
-        assert(reply.body_length == 8 && probex_load_le32(reply.body + 4) == 0x1dffe);
+        assert(reply.body_length == 8 && probex_load_le32(reply.body + 4) == 0x3dffe);
         send_op(1, base, 0, 0);
         send_op(3, base, 1, 0);
         assert(!(dhcsr & S_HALT));
@@ -166,5 +221,7 @@ int main(void)
         send_op(10, base, 8, 0);
         assert(reply.body[2] == PROBER_STATUS_IO_FAULT && steps == 4);
         fail_cleanup = false;
+        csw = initial_csw;
+        watchpoint_receipt();
     }
 }

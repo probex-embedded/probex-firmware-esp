@@ -95,8 +95,32 @@ PROBER_LAYOUT_ASSERT_OFFSET(riscv_dtm_info_t, discovered, 16U);
 PROBER_LAYOUT_ASSERT_NO_TAIL_PADDING(riscv_dtm_info_t, last_dmi_response);
 
 #if PROBEX_ENABLE_RISCV
+#define RISCV_JTAG_MAX_CHAIN_TAPS 16U
+#define RISCV_JTAG_MAX_CHAIN_IR_BITS 64U
+
+typedef struct {
+    uint32_t id[RISCV_JTAG_MAX_CHAIN_TAPS]; /* Zero for reset BYPASS. */
+    uint8_t ir[RISCV_JTAG_MAX_CHAIN_TAPS];  /* Zero if boundaries are ambiguous. */
+} riscv_jtag_taps_t;
+
+typedef struct {
+    riscv_jtag_taps_t taps;
+    uint64_t capture;
+    uint16_t dtm_mask; /* Bit i means TAP i passed the DTM probes. */
+    uint8_t tap_count;
+    uint8_t ir_bits;
+} riscv_jtag_chain_t;
+
+/** Inspect all TAPs without selecting one. Optional lengths apply only to
+ * this scan. Ambiguous IR boundaries still yield the IDs and Capture-IR. */
+probex_status_t riscv_dtm_query_jtag_chain(riscv_jtag_chain_t *chain, const uint8_t *ir_lengths, uint8_t count);
 /** Invalidate discovery and cached DMI state for the current link. */
 void riscv_dtm_invalidate(void);
+/** Select a four-wire JTAG chain for this transport generation. TAPs are
+ * ordered from TDO to TDI. Use (0xff, NULL, 0) to restore auto-detection. */
+probex_status_t riscv_dtm_set_jtag_chain(uint8_t active, const uint8_t *ir_lengths, uint8_t count);
+/** True only after discovery has confirmed a single TAP. */
+bool riscv_dtm_single_tap(void);
 /** Check whether discovery recognized the GD32VF103 DTM and companion TAP.
  * @return True when both TAPs were recognized.
  */
@@ -140,19 +164,16 @@ probex_status_t riscv_dtm_get_info(riscv_dtm_info_t *info);
  * @return ProbeX status for DMI reset and any readback.
  */
 probex_status_t riscv_dtm_dmi_reset(uint32_t *dtmcs);
-/** Reset the transport and invalidate the cached target discovery. */
-void riscv_dtm_hard_reset(void);
-/** Re-read the target IDCODE from the wire (Test-Logic-Reset plus one
- * 32-bit DR scan) and validate it against the discovery rules: a TDO line
- * stuck low scans as zero, stuck high as all ones, and no JTAG idcode has
- * bit 0 clear. When the DTM was already discovered, a valid but different
- * idcode also fails: the target on the wire is not the one this transport
- * was discovered against. On failure the cached DTM state is invalidated so
- * the next operation re-discovers instead of trusting stale parameters, and
- * *scanned_idcode (when not NULL) still receives the raw bits for diagnosis.
+/** Reset the transport and invalidate the cached target discovery.
+ * @return ProbeX status for chain discovery, the reset write and TAP reset.
+ */
+probex_status_t riscv_dtm_hard_reset(void);
+/** Re-read the reset IDCODE and check the active JTAG chain. Changes to
+ * the selected TAP, IDCODEs or IR lengths invalidate discovery.
  * Test-Logic-Reset discards any in-flight DMI transaction, so only call this
  * between operations.
- * @param[out] scanned_idcode Optional raw 32-bit scan result when a scan was performed.
+ * @param[out] scanned_idcode Optional DTM IDCODE, or the first 32 reset
+ * bits if the scan completed but the DTM could not be identified.
  * @return PROBER_STATUS_OK if the scanned IDCODE passed validation, or a ProbeX error status.
  */
 probex_status_t riscv_dtm_verify_target_presence(uint32_t *scanned_idcode);

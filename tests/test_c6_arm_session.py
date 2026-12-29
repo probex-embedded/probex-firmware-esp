@@ -141,11 +141,13 @@ static uint8_t s_swj_transport;static bool s_swj_attached,s_swj_clock_high;
 static uint64_t probex_load_le64(const void*p){uint64_t x;memcpy(&x,p,8);return x;}
 """
     low += "\n".join(line for line in protocol.read_text().splitlines()
-                     if line.startswith(("#define ARM_DFP_BATCH_", "#define ARM_DFP_OP_", "#define ARM_DFP_DAP_", "#define ARM_DFP_TRANSPORT_"))) + "\n"
+                     if line.startswith(("#define ARM_DFP_REQUEST_", "#define ARM_DFP_BATCH_", "#define ARM_DFP_OP_", "#define ARM_DFP_DAP_", "#define ARM_DFP_TRANSPORT_"))) + "\n"
     low += "\n".join(line for line in (CORE/"arm_dap.h").read_text().splitlines()
                      if line.startswith("#define ARM_DAP_BATCH_")) + "\n"
     low += r"""
-typedef struct {uint8_t ack;bool continued;} arm_dap_batch_result_t;
+typedef struct {uint8_t version,stage,request,ack,retries,status,abort_status,abort_ack,restore_status,cleanup_stage,cleanup_status,cleanup_ack;} arm_dap_diag_t;
+typedef struct {uint8_t ack;bool continued;arm_dap_diag_t *diag;} arm_dap_batch_result_t;
+typedef struct {uint64_t bank;uint8_t asize;} arm_dap_apv2_cache_t;
 static uint16_t probex_load_le16(const void*p){uint16_t x;memcpy(&x,p,2);return x;}
 static void probex_store_le16(void*p,uint16_t v){memcpy(p,&v,2);}
 static void probex_store_le64(void*p,uint64_t v){memcpy(p,&v,8);}
@@ -156,7 +158,7 @@ static void probex_store_le64(void*p,uint64_t v){memcpy(p,&v,8);}
 /* This peer tests raw JTAG operations, never memory/register DFP requests. */
 #define execute_dfp_dap_op(...) (assert(0), PROBER_STATUS_IO_FAULT)
 """
-    low += functions(protocol,"dfp_needs_jtag_dap","parse_dfp_batch")
+    low += functions(protocol,"dfp_logical_dap","parse_dfp_batch")
     low += functions(protocol,"reply_status","dfp_wire_safety","dfp_jtag_tms","execute_dfp_jtag_op",
                      "start_dfp_wire","stop_dfp_wire","tunnel_arm_release_swj_pins","arm_swj_drive_mask",
                      "swj_pins_sample","handle_arm_swj_pins","handle_arm_jtag_chain","check_dfp_jtag_batch","handle_execute_dap_batch")

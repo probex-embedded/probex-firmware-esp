@@ -733,11 +733,8 @@ probex_status_t trv_handle_rtt_transfer(const tunnel_frame_t *request, tunnel_re
 
     if (count != 0U) {
         const size_t first = MIN(count, capacity - offset);
-        bool chain_transport = transport.type == DEBUG_TRANSPORT_JTAG_GPIO ||
-                               (transport.type == DEBUG_TRANSPORT_CJTAG_GPIO && transport.clock_hz > 1000000U);
-#ifdef PROBEX_CJTAG_FRAME_SCAN
-        chain_transport |= transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
-#endif
+        const bool chain_transport = transport.type == DEBUG_TRANSPORT_JTAG_GPIO ||
+                                     transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
         bool chain_span = first == count;
 #ifdef PROBEX_JTAG_SBA_WRITE_CONTINUATION
         if (down && transport.type == DEBUG_TRANSPORT_JTAG_GPIO &&
@@ -768,7 +765,7 @@ probex_status_t trv_handle_rtt_transfer(const tunnel_frame_t *request, tunnel_re
             /* On non-EVK JTAG, retire the packed scope before a wrap so
              * each segment uses the checked SBA setup and response path. */
             if (first < count && transport.type == DEBUG_TRANSPORT_JTAG_GPIO &&
-                transport.clock_hz == 30000000U && !probex_board_info()->evk_jtag_acceleration) {
+                !probex_board_info()->evk_jtag_acceleration) {
                 riscv_dtm_packed_scope_end();
             }
             status = rtt_ring_sba_read_segment(buffer, capacity, offset, data, first);
@@ -980,11 +977,7 @@ probex_status_t trv_handle_memory(const tunnel_frame_t *request, tunnel_reply_t 
 #ifdef PROBEX_JTAG_SBA_DIRECT_TX
         if (sba && width == 4U && ((uintptr_t)reply->body & 3U) == 0U) {
             const debug_transport_status_t transport = debug_transport_get_status();
-            if (transport.type == DEBUG_TRANSPORT_JTAG_GPIO
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-                && transport.clock_hz == 50000000U
-#endif
-                ) {
+            if (transport.type == DEBUG_TRANSPORT_JTAG_GPIO) {
                 data = reply->body;
             }
         }

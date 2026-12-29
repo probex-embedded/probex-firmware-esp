@@ -780,11 +780,7 @@ probex_status_t riscv_debug_read_memory_chunk(uint64_t address, uint8_t access_s
     bool fixed_single_block = false;
 
     if (!continuing && ((!more && wrap_address == NULL && !fixed_single_block) || access_size != 4U || length < 8U ||
-                        transport.type != DEBUG_TRANSPORT_JTAG_GPIO
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-                        || transport.clock_hz != 50000000U
-#endif
-                        )) {
+                        transport.type != DEBUG_TRANSPORT_JTAG_GPIO)) {
         return riscv_debug_read_memory(address, access_size, data, length);
     }
     probex_status_t status = continuing ? PROBER_STATUS_OK : rd_validate_sba_memory_request(address, access_size, data, length);
@@ -1833,11 +1829,7 @@ static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(ui
 #ifdef PROBEX_JTAG_FRAME_DMA
         use_address_pipeline |= sba_frame_link(transport);
 #else
-        use_address_pipeline |= transport.type == DEBUG_TRANSPORT_JTAG_GPIO
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-                                && transport.clock_hz == 50000000U
-#endif
-                                ;
+        use_address_pipeline |= transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
 #endif
     }
 #endif
@@ -1937,7 +1929,6 @@ static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(ui
         first_word_ready = sba_frame_link(transport);
 #else
         first_word_ready = transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
-        first_word_ready &= transport.clock_hz == 50000000U;
 #endif
     }
 #endif
@@ -2038,8 +2029,7 @@ static __attribute__((noinline)) probex_status_t sba_read_memory_stream_burst(ui
     }
 
     const debug_transport_status_t transport = debug_transport_get_status();
-    bool pipeline_close = rtt_short && transport.type == DEBUG_TRANSPORT_JTAG_GPIO &&
-                         transport.clock_hz == 30000000U;
+    bool pipeline_close = rtt_short && transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
 #ifdef PROBEX_CJTAG_FRAME_SCAN
     pipeline_close |= rtt_short && transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
 #endif

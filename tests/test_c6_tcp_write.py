@@ -23,6 +23,22 @@ static uint8_t s_submitted_stream_tunnel = PROBER_TUNNEL_ARM;
 static uint8_t s_submitted_opcode = ARM_OP_MEM_WRITE;
 """ + gate + r"""
 int main(void) {
+    for (unsigned flags = 0; flags < 256; ++flags) {
+        uint8_t wire[8] = {3, flags, 1, 0, 0, 0, 0x10, 0};
+        tunnel_frame_t req;
+        size_t used;
+        tunnel_parser_init(&s_parser);
+        assert(tunnel_parser_push_bytes(&s_parser, wire, sizeof wire, &used, &req)
+               == TUNNEL_PARSER_FRAME_READY && used == sizeof wire);
+        assert(!arm_stream_push_start(&req));
+        req.body_length = 16;
+        assert(arm_stream_push_start(&req) == (flags == 0x10 || flags == 0x20));
+        req.opcode = ARM_OP_SWO;
+        assert(!arm_stream_push_start(&req));
+        req.opcode = ARM_OP_SAMPLE_STREAM;
+        req.tunnel_id = PROBER_TUNNEL_RISCV_DEBUG;
+        assert(!arm_stream_push_start(&req));
+    }
     uint8_t bytes[4100] = {PROBER_TUNNEL_ARM, PROBER_FRAME_REQUEST, 1, 0,
                            0xfc, 0x0f, ARM_OP_MEM_WRITE, 0};
     for (size_t i = 8; i < sizeof bytes; ++i) bytes[i] = (uint8_t)i;

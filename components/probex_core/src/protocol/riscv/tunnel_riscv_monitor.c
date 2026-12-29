@@ -293,9 +293,6 @@ static probex_status_t emit_memory_read_stream_chunk(tunnel_reply_t *reply)
 #ifdef PROBEX_JTAG_SBA_DIRECT_TX
     const debug_transport_status_t transport = debug_transport_get_status();
     if (g_trv_read_stream.access_size == 4U && transport.type == DEBUG_TRANSPORT_JTAG_GPIO &&
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-        transport.clock_hz == 50000000U &&
-#endif
         ((uintptr_t)payload & 1U) == 0U) {
         data = payload;
     }
@@ -957,6 +954,7 @@ probex_status_t trv_handle_periodic_memory_region_dump(const tunnel_frame_t *req
     g_trv_periodic_region_stream.probe_cpu_hz = (uint32_t)probe_cpu_hz;
     g_trv_periodic_region_stream.period_cycles = period_us * probe_cpu_hz / 1000000U;
     g_trv_periodic_region_stream.next_due_cycle = 0U;
+    g_trv_periodic_region_stream.prepare_cycles = 0U;
     g_trv_periodic_region_stream.sample_bytes = sample_bytes;
     g_trv_periodic_region_stream.samples_per_frame = samples_per_frame;
     g_trv_periodic_region_stream.sequence = 0U;
@@ -1031,7 +1029,22 @@ probex_status_t trv_handle_periodic_memory_region_dump(const tunnel_frame_t *req
         g_trv_periodic_region_stream.active = false;
         return trv_reply_status(reply, request->opcode, PROBER_STATUS_UNAVAILABLE);
     }
-    return emit_periodic_memory_region_dump_chunk(reply);
+    /* The first foreground sample is immediate. Its timestamp includes SBA
+     * setup but excludes data reads and transport time. Use the same clock
+     * as the sample, including on ports with a separate delay counter. */
+    periodic_memory_region_dump_stream_t *stream = &g_trv_periodic_region_stream;
+    if (!period_us || stream->buffered_paced)
+        return emit_periodic_memory_region_dump_chunk(reply);
+
+    const uint32_t start = (uint32_t)stream_now();
+    const probex_status_t status = emit_periodic_memory_region_dump_chunk(reply);
+    if (status == PROBER_STATUS_OK && stream->active) {
+        const uint8_t *first = &reply->body[RISCV_DEBUG_PERIODIC_REGION_RESPONSE_HEADER];
+        const uint32_t setup = probex_load_le32(first) - start;
+        const uint32_t margin = (stream->probe_cpu_hz / 1000000U) * RISCV_DEBUG_PACED_MARGIN_US;
+        stream->prepare_cycles = MIN(stream->period_cycles, (uint64_t)setup + margin);
+    }
+    return status;
 }
 
 PROBER_DEBUG_RAMFUNC
@@ -1268,11 +1281,8 @@ bool tunnel_riscv_debug_stream_ready(void)
     if (!g_trv_periodic_region_stream.active || g_trv_periodic_region_stream.next_due_cycle == 0U) {
         return tunnel_riscv_debug_stream_active();
     }
-    uint64_t lead = (g_trv_periodic_region_stream.probe_cpu_hz / 1000000U) * RISCV_DEBUG_PACED_PREPARE_US;
-    if (lead > g_trv_periodic_region_stream.period_cycles) {
-        lead = g_trv_periodic_region_stream.period_cycles;
-    }
-    return (int64_t)(g_trv_periodic_region_stream.next_due_cycle - stream_now()) <= (int64_t)lead;
+    return (int64_t)(g_trv_periodic_region_stream.next_due_cycle - stream_now()) <=
+           (int64_t)g_trv_periodic_region_stream.prepare_cycles;
 }
 
 PROBER_DEBUG_RAMFUNC

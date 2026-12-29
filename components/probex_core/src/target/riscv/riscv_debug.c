@@ -399,7 +399,7 @@ uint8_t riscv_debug_progbuf_stream_idle_cycles(void)
     const debug_transport_status_t link = debug_transport_get_status();
     bool grouped = link.type == DEBUG_TRANSPORT_JTAG_GPIO;
 #ifdef PROBEX_CJTAG_FRAME_SCAN
-    grouped |= link.type == DEBUG_TRANSPORT_CJTAG_GPIO && link.clock_hz >= 1000000U;
+    grouped |= link.type == DEBUG_TRANSPORT_CJTAG_GPIO;
 #endif
     if (grouped && dtm_fixed_dmi_scanner_eligible()) {
         return 0U;
@@ -418,7 +418,7 @@ uint8_t riscv_debug_progbuf_trigger_delay_us(void)
 #ifdef PROBEX_CJTAG_FRAME_SCAN
     /* The OScan1 DATA4 backend polls ABSTRACTCS in the same DMA group.
      * A foreground delay would select the per-frame fallback. */
-    if (transport.type == DEBUG_TRANSPORT_CJTAG_GPIO && transport.clock_hz == 50000000U &&
+    if (transport.type == DEBUG_TRANSPORT_CJTAG_GPIO &&
         dtm_fixed_dmi_scanner_eligible() && dtm_dmi_additional_idle_cycles() <= 18U) {
         return 0U;
     }
@@ -788,7 +788,7 @@ static probex_status_t wch_memory_command(uint32_t address, const uint8_t *write
 }
 #endif
 
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
 static probex_status_t read_register_batch_hart_status(uint32_t *dmstatus);
 
 static inline bool register_frame_transport(void)
@@ -817,25 +817,20 @@ static inline bool begin_primitive_scope(void)
 
 static inline bool register_frame_bound(void)
 {
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     return riscv_dtm_packed_scope_active() && register_frame_transport();
 #else
     return false;
 #endif
 }
 
-/* Time from submitting COMMAND, including the command's own scan. On this
- * 50 MHz link the first poll at 5.9 us still observed BUSY. Use the same
- * pipeline to collect the command ACK and the first ABSTRACTCS. The
- * deadline only schedules the poll; BUSY and CMDERR remain authoritative. */
-enum {
-    REGISTER_POLL_HALF_US = 15U,
-    GPR_POLL_50MHZ_HALF_US = 13U,
-};
+/* Budget from COMMAND submission, including scan time. A slow wire
+ * consumes the budget itself. ABSTRACTCS still determines completion. */
+enum { REGISTER_POLL_HALF_US = 15U, GPR_POLL_HALF_US = 13U };
 
 static inline uint32_t register_poll_start(void)
 {
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     return (uint32_t)probex_get_mcycle();
 #else
     return 0U;
@@ -845,7 +840,7 @@ static inline uint32_t register_poll_start(void)
 PROBER_DEBUG_RAMFUNC
 static probex_status_t submit_register_poll(riscv_dtm_dmi_pipeline_t *pipeline, uint32_t start, unsigned half_us)
 {
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     if (register_frame_bound()) {
         const uint32_t cycles = (probex_pal_cycles_hz() / 2000000U) * half_us;
         while ((uint32_t)probex_get_mcycle() - start < cycles) {
@@ -1243,7 +1238,7 @@ PROBER_DEBUG_RAMFUNC
 probex_status_t riscv_debug_get_hart_status(riscv_hart_status_t *hart_status)
 {
     uint32_t dmstatus;
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     /* The DMSTATUS request can capture the DMCONTROL response. Keep
      * acknowledgement of the sticky reset edge after both replies. */
     const bool bind = begin_primitive_scope();
@@ -1666,7 +1661,7 @@ unsigned rd_cjtag_register_polls(void)
 {
     /* Same 7.5 us initial poll budget as submit_register_poll. */
     const unsigned slots = 3U * (46U + dtm_dmi_additional_idle_cycles());
-    return debug_transport_get_status().clock_hz * 15U > slots * 2000000U ? 2U : 1U;
+    return debug_transport_get_status().clock_hz * REGISTER_POLL_HALF_US > slots * 2000000U ? 2U : 1U;
 }
 
 static probex_status_t cjtag_single_register(uint32_t command, uint64_t prefix, bool prepared)
@@ -2054,13 +2049,29 @@ probex_status_t riscv_debug_end_register_reads(const riscv_debug_register_batch_
     return rd_validate_selected_hart(dmstatus, true);
 }
 
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
+/* A snapshot needs both DMCONTROL and DMSTATUS even if the last
+ * register failed. Keep the generation and reset checks on both links. */
+static probex_status_t validate_snapshot_tail(const riscv_debug_register_batch_t *batch,
+                                              uint32_t control, uint32_t status)
+{
+    if (!register_snapshot_context_matches(batch) || !(control & DMCONTROL_DMACTIVE)) {
+        return PROBER_STATUS_INVALID_STATE;
+    }
+    g_rd_debug.info.dmstatus = status;
+    if (status & DMSTATUS_ANYHAVERESET) {
+        g_rd_debug.selected_hart_xlen = 0U;
+        return PROBER_STATUS_INVALID_STATE;
+    }
+    return rd_validate_selected_hart(status, true);
+}
+
 #ifdef PROBEX_CJTAG_FRAME_SCAN
 /* ABSTRACTAUTO is clear. Once a command has completed, issue its DATA0
  * read immediately before the next COMMAND. The following poll and drain
  * are in the same DMA transfer. No command follows an unchecked status. */
 PROBER_DEBUG_RAMFUNC
-static probex_status_t read_cjtag_gprs(const riscv_debug_register_batch_t *batch, uint16_t first, unsigned count,
+static probex_status_t read_cjtag_gprs(const riscv_debug_register_batch_t *batch, const uint16_t *regs, unsigned count,
                                       uint32_t *values, probex_status_t *errors)
 {
     uint64_t pending = 0U;
@@ -2069,7 +2080,7 @@ static probex_status_t read_cjtag_gprs(const riscv_debug_register_batch_t *batch
         if (!register_snapshot_context_matches(batch) || !register_frame_bound()) {
             return PROBER_STATUS_INVALID_STATE;
         }
-        const uint32_t command = (2UL << COMMAND_AARSIZE_SHIFT) | COMMAND_TRANSFER | (first + i);
+        const uint32_t command = (2UL << COMMAND_AARSIZE_SHIFT) | COMMAND_TRANSFER | regs[i];
         const probex_status_t status = rd_cjtag_access_register(command, pending, pending ? &values[i - 1U] : NULL,
                                                              &polls, &errors[i]);
         if (status != PROBER_STATUS_OK) {
@@ -2094,32 +2105,48 @@ static probex_status_t read_cjtag_gprs(const riscv_debug_register_batch_t *batch
     if ((rx[1] >> 34U) != DMI_DM_DATA0) {
         return PROBER_STATUS_IO_FAULT;
     }
-    if (!register_snapshot_context_matches(batch) || !((rx[2] >> 2U) & DMCONTROL_DMACTIVE)) {
-        return PROBER_STATUS_INVALID_STATE;
-    }
-    const uint32_t dmstatus = (uint32_t)(rx[3] >> 2U);
-    g_rd_debug.info.dmstatus = dmstatus;
-    if (dmstatus & DMSTATUS_ANYHAVERESET) {
-        g_rd_debug.selected_hart_xlen = 0U;
-        return PROBER_STATUS_INVALID_STATE;
-    }
     values[count - 1U] = (uint32_t)(rx[1] >> 2U);
-    return rd_validate_selected_hart(dmstatus, true);
+    return validate_snapshot_tail(batch, (uint32_t)(rx[2] >> 2U), (uint32_t)(rx[3] >> 2U));
 }
 #endif
+
+/* Read all four admission registers with a single drain. The first
+ * COMMAND is issued only after the entire group has been checked. */
+static probex_status_t read_snapshot_state(uint32_t *control, uint32_t *status,
+                                           uint32_t *autoexec, uint32_t *abstractcs)
+{
+    riscv_dtm_dmi_pipeline_t pipe = {0};
+    riscv_dtm_dmi_result_t result;
+    probex_status_t rc = rd_pipeline_begin(&pipe);
+    if (rc == PROBER_STATUS_OK) rc = rd_pipeline_read(&pipe, DMI_DM_DMCONTROL, NULL);
+    if (rc == PROBER_STATUS_OK) rc = rd_pipeline_read(&pipe, DMI_DM_DMSTATUS, &result);
+    if (rc == PROBER_STATUS_OK) {
+        *control = result.data;
+        rc = rd_pipeline_read(&pipe, DMI_DM_ABSTRACTAUTO, &result);
+    }
+    if (rc == PROBER_STATUS_OK) {
+        *status = result.data;
+        rc = rd_pipeline_read(&pipe, DMI_DM_ABSTRACTCS, &result);
+    }
+    if (rc == PROBER_STATUS_OK) {
+        *autoexec = result.data;
+        rc = rd_pipeline_finish(&pipe, &result);
+    }
+    if (rc == PROBER_STATUS_OK) {
+        *abstractcs = result.data;
+    } else {
+        riscv_dtm_dmi_pipeline_abort(&pipe);
+    }
+    return rc;
+}
 
 /* Access Register postincrement is ignored on this DTM. Keep explicit
  * COMMANDs. DATA0 is read-only with ABSTRACTAUTO clear, so it can carry
  * the preceding ABSTRACTCS response. No COMMAND follows an unchecked poll. */
 PROBER_DEBUG_RAMFUNC
-static probex_status_t read_gpr_pipeline(riscv_debug_register_batch_t *batch, uint16_t first, unsigned count,
+static probex_status_t read_gpr_pipeline(riscv_debug_register_batch_t *batch, const uint16_t *regs, unsigned count,
                                          uint32_t *values, probex_status_t *errors)
 {
-    const debug_transport_status_t link = debug_transport_get_status();
-    /* Qualified HPM5100 GPR reads can poll at 6.5 us from COMMAND
-     * submission. Leave CSR accesses and other link rates at 7.5 us. */
-    const unsigned poll_delay = link.type == DEBUG_TRANSPORT_JTAG_GPIO && link.clock_hz == 50000000U
-                                  ? GPR_POLL_50MHZ_HALF_US : REGISTER_POLL_HALF_US;
     riscv_dtm_dmi_pipeline_t pipeline = {0};
     riscv_dtm_dmi_result_t result;
     probex_status_t status = rd_pipeline_begin(&pipeline);
@@ -2128,7 +2155,7 @@ static probex_status_t read_gpr_pipeline(riscv_debug_register_batch_t *batch, ui
             status = PROBER_STATUS_INVALID_STATE;
             break;
         }
-        const uint32_t command = (2UL << COMMAND_AARSIZE_SHIFT) | COMMAND_TRANSFER | (first + i);
+        const uint32_t command = (2UL << COMMAND_AARSIZE_SHIFT) | COMMAND_TRANSFER | regs[i];
         const uint32_t start = register_poll_start();
         status = rd_pipeline_write(&pipeline, DMI_DM_COMMAND, command, &result);
         if (status != PROBER_STATUS_OK) {
@@ -2137,7 +2164,8 @@ static probex_status_t read_gpr_pipeline(riscv_debug_register_batch_t *batch, ui
         if (i != 0U) {
             values[i - 1U] = result.data;
         }
-        status = submit_register_poll(&pipeline, start, poll_delay);
+        const unsigned delay = regs[i] >= 0x1000U ? GPR_POLL_HALF_US : REGISTER_POLL_HALF_US;
+        status = submit_register_poll(&pipeline, start, delay);
         if (status == PROBER_STATUS_OK) {
             status = rd_pipeline_read(&pipeline, DMI_DM_DATA0, &result);
         }
@@ -2169,34 +2197,41 @@ static probex_status_t read_gpr_pipeline(riscv_debug_register_batch_t *batch, ui
         }
         for (++i; i < count; ++i) {
             uint64_t value = 0U;
-            errors[i] = riscv_debug_read_register_batch_item(batch, first + i, 4U, &value, UINT32_MAX);
+            errors[i] = riscv_debug_read_register_batch_item(batch, regs[i], 4U, &value, UINT32_MAX);
             values[i] = (uint32_t)value;
         }
-        return PROBER_STATUS_OK;
+        return riscv_debug_end_register_reads(batch);
+    }
+    /* Collect the last DATA0 in the first of the two hart checks. */
+    if (status == PROBER_STATUS_OK) status = rd_pipeline_read(&pipeline, DMI_DM_DMCONTROL, &result);
+    if (status == PROBER_STATUS_OK) {
+        values[count - 1U] = result.data;
+        status = rd_pipeline_read(&pipeline, DMI_DM_DMSTATUS, &result);
     }
     if (status == PROBER_STATUS_OK) {
+        const uint32_t control = result.data;
         status = rd_pipeline_finish(&pipeline, &result);
-        if (status == PROBER_STATUS_OK) {
-            values[count - 1U] = result.data;
-        }
+        if (status == PROBER_STATUS_OK) return validate_snapshot_tail(batch, control, result.data);
     }
-    if (status != PROBER_STATUS_OK) {
-        riscv_dtm_dmi_pipeline_abort(&pipeline);
-    }
+    riscv_dtm_dmi_pipeline_abort(&pipeline);
     return status;
 }
 
 PROBER_DEBUG_RAMFUNC
-probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32_t *values,
+probex_status_t riscv_debug_try_gpr_reads(const uint16_t *regs, unsigned count, uint32_t *values,
                                          probex_status_t *errors, bool *handled)
 {
     *handled = false;
-    const bool snapshot34 = count == 34U && first == 0x1000U &&
-        debug_transport_get_status().type == DEBUG_TRANSPORT_JTAG_GPIO;
-    if (!snapshot34 && (first < 0x1000U || first > 0x101fU || count < 4U || count > 0x1020U - first))
-        return PROBER_STATUS_OK;
+    if (count < 2U || count > RISCV_DEBUG_SNAPSHOT_REGS) return PROBER_STATUS_OK;
+    for (unsigned i = 0; i < count; ++i) {
+        if ((regs[i] < 0x1000U || regs[i] > 0x101fU) && regs[i] != CSR_DPC && regs[i] != 0x300U)
+            return PROBER_STATUS_OK;
+    }
 #if PROBEX_ENABLE_WCH && defined(PROBEX_WCH_PACKED_RVSWD)
     if (rd_wch_x315()) {
+        if (count < 4U || count > 32U || regs[0] < 0x1000U) return PROBER_STATUS_OK;
+        for (unsigned i = 1; i < count; ++i)
+            if (regs[i] != regs[0] + i) return PROBER_STATUS_OK;
         riscv_debug_register_batch_t snapshot = {0};
         riscv_hart_status_t hart;
         probex_status_t rc = rd_observe_register_hart(&snapshot, &hart);
@@ -2214,8 +2249,6 @@ probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32
         }
         if (mask || !g_rd_debug.info.datacount || !register_snapshot_context_matches(&snapshot))
             return PROBER_STATUS_INVALID_STATE;
-        uint16_t regs[32];
-        for (unsigned i = 0; i < count; ++i) regs[i] = first + i;
         *handled = true;
         rc = rd_wch_registers(regs, values, count, false, errors);
         return rc == PROBER_STATUS_OK ? riscv_debug_end_register_reads(&snapshot) : rc;
@@ -2226,7 +2259,7 @@ probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32
     }
     probex_status_t status = PROBER_STATUS_OK;
     riscv_debug_register_batch_t batch = {0};
-    uint32_t dmstatus, autoexec, abstractcs;
+    uint32_t control, dmstatus, autoexec, abstractcs;
     if (!register_frame_bound()) {
         goto done;
     }
@@ -2239,39 +2272,30 @@ probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32
                                DMI_FIXED_READ(DMI_DM_ABSTRACTAUTO), DMI_FIXED_READ(DMI_DM_ABSTRACTCS), 0U};
         uint64_t rx[5];
         status = rd_note_pipeline_status(dtm_cjtag_control(tx, rx, 5U));
-        if (status != PROBER_STATUS_OK || !((rx[1] >> 2U) & DMCONTROL_DMACTIVE)) {
-            goto done;
-        }
+        if (status != PROBER_STATUS_OK) goto done;
+        control = (uint32_t)(rx[1] >> 2U);
         dmstatus = (uint32_t)(rx[2] >> 2U);
-        g_rd_debug.info.dmstatus = dmstatus;
-        if (dmstatus & DMSTATUS_ANYHAVERESET) {
-            g_rd_debug.selected_hart_xlen = 0U;
-        }
         autoexec = (uint32_t)(rx[3] >> 2U);
         abstractcs = (uint32_t)(rx[4] >> 2U);
     } else
 #endif
     {
-        status = read_register_batch_hart_status(&dmstatus);
+        status = read_snapshot_state(&control, &dmstatus, &autoexec, &abstractcs);
+        if (status != PROBER_STATUS_OK) goto done;
     }
-    if (status != PROBER_STATUS_OK || !register_frame_bound() ||
-        (dmstatus & DMSTATUS_ANYHAVERESET) != 0U || rd_validate_selected_hart(dmstatus, true) != PROBER_STATUS_OK ||
+    if (!(control & DMCONTROL_DMACTIVE) || !register_frame_bound()) goto done;
+    g_rd_debug.info.dmstatus = dmstatus;
+    if (dmstatus & DMSTATUS_ANYHAVERESET) {
+        g_rd_debug.selected_hart_xlen = 0U;
+        goto done;
+    }
+    if (rd_validate_selected_hart(dmstatus, true) != PROBER_STATUS_OK ||
         rd_validate_register_width(4U) != PROBER_STATUS_OK) {
         goto done;
     }
     batch.generation = g_rd_debug.info.transport_generation;
     batch.discovery_epoch = s_debug_discovery_epoch;
     batch.read_snapshot = true;
-#ifdef PROBEX_CJTAG_FRAME_SCAN
-    if (!grouped)
-#endif
-    {
-        status = riscv_dtm_dmi_read_after(DMI_DM_ABSTRACTAUTO, 0U, &autoexec, DMI_DM_ABSTRACTCS, &abstractcs);
-        if (status != PROBER_STATUS_OK) {
-            status = rd_note_pipeline_status(status);
-            goto done;
-        }
-    }
     if (autoexec != 0U) {
         status = PROBER_STATUS_INVALID_STATE;
         goto done;
@@ -2282,22 +2306,11 @@ probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32
     *handled = true;
 #ifdef PROBEX_CJTAG_FRAME_SCAN
     if (grouped) {
-        status = read_cjtag_gprs(&batch, first, count, values, errors);
+        status = read_cjtag_gprs(&batch, regs, count, values, errors);
         goto done;
     }
 #endif
-    status = read_gpr_pipeline(&batch, first, snapshot34 ? 32U : count, values, errors);
-    if (status == PROBER_STATUS_OK && snapshot34) {
-        /* Keep the same halted-hart snapshot, but retain the checked CSR path. */
-        uint64_t value = 0U;
-        errors[32] = riscv_debug_read_register_batch_item(&batch, CSR_DPC, 4U, &value, 0x300U);
-        values[32] = (uint32_t)value;
-        errors[33] = riscv_debug_read_register_batch_item(&batch, 0x300U, 4U, &value, UINT32_MAX);
-        values[33] = (uint32_t)value;
-    }
-    if (status == PROBER_STATUS_OK) {
-        status = riscv_debug_end_register_reads(&batch);
-    }
+    status = read_gpr_pipeline(&batch, regs, count, values, errors);
 done:
     riscv_dtm_packed_scope_end();
     return status;
@@ -2439,11 +2452,11 @@ static probex_status_t register_batch_item(uint16_t regno, uint8_t width_bytes, 
 
 static inline probex_status_t single_register(uint16_t regno, uint8_t width_bytes, uint64_t *value, bool write)
 {
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     const bool bind = value != NULL && begin_primitive_scope();
 #endif
     const probex_status_t status = register_batch_item(regno, width_bytes, value, write, NULL, UINT32_MAX);
-#ifdef PROBEX_JTAG_FRAME_DMA
+#ifdef PROBEX_RV32_REGISTER_PIPELINE
     if (bind) {
         riscv_dtm_packed_scope_end();
     }
@@ -3345,8 +3358,7 @@ probex_status_t riscv_debug_read_rtt_metadata(uint64_t address, uint8_t *data, s
     probex_status_t status = PROBER_STATUS_OK;
     uint32_t dmcontrol = 0U;
     uint32_t sbcs;
-    bool check_state = transport.clock_hz == 30000000U;
-    bool packed_state = transport.type == DEBUG_TRANSPORT_JTAG_GPIO && check_state;
+    bool packed_state = transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
 #ifdef PROBEX_CJTAG_FRAME_SCAN
     packed_state |= transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
 #endif
@@ -3989,7 +4001,7 @@ probex_status_t riscv_debug_sample_regions_sba(const riscv_debug_sample_region_t
                 dtm_dmi_additional_idle_cycles() <= 20U &&
                 (region_count != 1U || regions[0].address <= UINT32_MAX - sample_bytes);
 #endif
-    if (fixed && eligible && access_size == 4U && *sample_count >= 2U &&
+    if (fixed && eligible && dtm_fixed_dmi_scanner_eligible() && access_size == 4U && *sample_count >= 2U &&
         *sample_count <= PROBEX_JTAG_FIXED_WORD_MAX_SAMPLES) {
         return capture_sba_words(regions, region_count, sample_bytes / 4U, records, record_bytes,
                                  *sample_count, (uint32_t)period_cycles, generation);

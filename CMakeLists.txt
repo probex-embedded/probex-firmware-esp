@@ -14,7 +14,7 @@ if(NOT IDF_TARGET STREQUAL "esp32c6")
 endif()
 
 if(NOT DEFINED PROBEX_VERSION)
-    set(PROBEX_VERSION "0.5.6")
+    set(PROBEX_VERSION "0.7.0")
 endif()
 set(PROJECT_VER "${PROBEX_VERSION}")
 project(probex_esp)
