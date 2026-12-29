@@ -21,6 +21,18 @@
 #if CONFIG_PROBEX_SWD_SPI_FAST
 #include "esp_swd_spi.h"
 #endif
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+#include "esp_swd_dedic.h"
+static bool s_dap_batch, s_dap_pads;
+
+static inline void dap_release_pads(void)
+{
+    if (s_dap_pads) {
+        swd_dedic_end();
+        s_dap_pads = false;
+    }
+}
+#endif
 
 enum {
     SWJ_CLOCK = 1U << 0,
@@ -119,6 +131,9 @@ static bool spi_swd_init(uint32_t hz)
 #endif
     s_spi_bus_acquired = true;
     s_spi_swd_active = true;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    swd_dedic_prepare(hz, idle_high);
+#endif
     return true;
 }
 
@@ -131,7 +146,16 @@ void esp_arm_park(void)
     probex_pal_irq_unlock(irq);
 
     if (prev == ESP_ARM_NONE) return;
-    if (s_spi_swd_active) spi_swd_deinit();
+    if (s_spi_swd_active) {
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+        dap_release_pads();
+        s_dap_batch = false;
+#endif
+        spi_swd_deinit();
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+        swd_dedic_release();
+#endif
+    }
     if (prev == ESP_ARM_JTAG) {
         esp_jtag_release();
         return;
@@ -231,6 +255,9 @@ void probex_swd_stop(void) { esp_arm_park(); }
 IRAM_ATTR bool probex_swd_sequence(unsigned bits, bool drive, uint64_t tx, uint64_t *rx)
 {
     if (s_link != ESP_ARM_SWD || !bits || bits > 64U || probex_transport_protocol_reset_pending()) return false;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    dap_release_pads();
+#endif
     if (s_spi_swd_active) {
 #if CONFIG_PROBEX_SWD_SPI_FAST
         if (s_swd_spi_fault) return false;
@@ -356,11 +383,34 @@ IRAM_ATTR bool swd_wire_request(unsigned period, unsigned tx_bits, uint16_t tx,
     return true;
 }
 
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+void probex_swd_batch_enable(void)
+{
+    s_dap_batch = s_spi_swd_active && s_link == ESP_ARM_SWD;
+}
+#endif
+
 IRAM_ATTR bool probex_swd_exchange(uint8_t request, uint32_t *data, uint8_t *ack)
 {
     if (s_link != ESP_ARM_SWD || !ack) return false;
     uint32_t ignored = 0;
     *ack = SWD_NO_ACK;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+    /* ORUNDETECT needs a data phase even on WAIT/FAULT. Leave that case
+     * and all writes on SPI2. Never retry after a request has been issued. */
+    if (s_dap_batch && (request & SWD_REQ_READ) && !(request & SWD_REQ_ORUN) &&
+        !s_swd_spi_fault && (s_dap_pads || swd_dedic_begin())) {
+        s_dap_pads = true;
+        const uint32_t bits = request & 15U;
+        const uint32_t header = 0x81U | (bits << 1U) | (__builtin_parity(bits) << 5U);
+        const bool ok = swd_dedic_dap_read(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                           data ? data : &ignored, header, s_dedic.output_bit, ack);
+        if (!ok)
+            dap_release_pads();
+        return ok || *ack == SWD_ACK_WAIT || *ack == SWD_ACK_FAULT;
+    }
+    dap_release_pads();
+#endif
     return swd_wire_packet(s_half, request, data ? data : &ignored, ack, 2U, false);
 }
 
@@ -380,15 +430,76 @@ bool probex_swd_transfer(uint32_t hz, bool select_swd, uint8_t request, uint32_t
     return ok;
 }
 
-bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+/* Called once per group after masking interrupts, before any wire activity. */
+IRAM_ATTR bool esp_swd_dedic_active(void)
+{
+    return s_link == ESP_ARM_SWD && !probex_transport_protocol_reset_pending();
+}
+
+IRAM_ATTR bool probex_swd_sample_acquire(void)
+{
+    return s_link == ESP_ARM_SWD && s_spi_swd_active && !s_swd_spi_fault && swd_dedic_begin();
+}
+
+IRAM_ATTR bool probex_swd_sample_post(uint8_t *previous)
+{
+    /* TAR stays fixed (CSW.AddrInc=Off). Use one checked 0x9f assembly
+     * transfer per timestamp, with MIE restored between samples. The first
+     * response belongs to the previous AP transaction, not this sample. */
+    uint32_t discard;
+    return swd_dedic_read_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                previous ? previous : (uint8_t *)&discard, 1U);
+}
+
+IRAM_ATTR void probex_swd_sample_release(void)
+{
+    swd_dedic_end();
+}
+#endif
+
+IRAM_ATTR bool probex_swd_mem_ap_burst(unsigned words, const uint8_t *write_data, uint8_t *read_data)
 {
     if (s_link != ESP_ARM_SWD) return false;
+#if CONFIG_PROBEX_SWD_DEDIC_READ
+#if CONFIG_PROBEX_SWD_DEDIC_WRITE
+    /* TAR is already set. Once a DRW is issued, never retry it on SPI2.
+     * The DAP layer drains posted writes and checks sticky status. */
+    if (write_data && !read_data && words > 1U && s_spi_swd_active &&
+        !s_swd_spi_fault && swd_dedic_begin()) {
+        const bool ok = swd_dedic_write_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                              write_data, words, s_dedic.output_bit);
+        swd_dedic_end();
+        return ok;
+    }
+#endif
+    /* Let SPI2 prime the posted read. Never replay a DRW after a wire error. */
+    if (!write_data && read_data && words > 1U && s_spi_swd_active &&
+        !s_swd_spi_fault && swd_dedic_begin()) {
+        const bool ok = swd_dedic_read_burst(s_dedic.clk, s_dedic.data, s_dedic.input,
+                                             read_data, words);
+        swd_dedic_end();
+        return ok;
+    }
+#endif
     const bool write = (write_data != NULL);
     const uint8_t req = write ? 0x0DU : 0x0FU;
+    /* Only defer idle inside this burst. SPI2 sends the low bits first,
+     * so each subsequent 10-bit command starts with the two idle clocks.
+     * Keep the ACK and parity checks before issuing the next request. */
+#if CONFIG_PROBEX_SWD_BURST_IDLE
+    const bool fold_idle = !write && s_spi_swd_active && words > 1U;
+#else
+    const bool fold_idle = false;
+#endif
     for (unsigned i = 0; i < words; ++i) {
         uint32_t w = write ? probex_load_le32(write_data + i * 4U) : 0U;
-        uint8_t ack = 0U;
-        if (!probex_swd_exchange(req, &w, &ack) || ack != 0x01U) return false;
+        uint8_t ack = SWD_NO_ACK;
+        const unsigned lead = fold_idle && i != 0U ? 2U : 0U;
+        const unsigned idle = fold_idle && i + 1U < words ? 0U : 2U;
+        if (s_link != ESP_ARM_SWD ||
+            !swd_wire_packet(s_half, req, &w, &ack, idle, lead) || ack != SWD_ACK_OK)
+            return false;
         if (!write && read_data) probex_store_le32(read_data + i * 4U, w);
     }
     return true;

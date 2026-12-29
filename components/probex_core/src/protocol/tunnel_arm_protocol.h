@@ -22,6 +22,8 @@
 #define ARM_OP_SWJ_PINS            0x0DU
 #define ARM_OP_NATIVE_DEBUG        0x0EU
 #define ARM_OP_STRICT_DUMP          0x0FU
+#define ARM_OP_RTT_STREAM           0x10U
+#define ARM_OP_SAMPLE_STREAM        0x11U
 
 #ifdef PROBEX_ENABLE_ARM_NATIVE_DEBUG
 uint32_t tunnel_arm_native_actions(void);
@@ -52,6 +54,9 @@ bool tunnel_arm_memory_queued(tunnel_arm_memory_kind_t kind);
 void tunnel_arm_release_swj_pins(void);
 
 probex_status_t tunnel_arm_handle(probex_session_t *session, const tunnel_frame_t *request, tunnel_reply_t *reply);
+bool tunnel_arm_sample_poll(void);
+probex_status_t tunnel_arm_sample_handle(const probex_session_t *session, const tunnel_frame_t *request,
+                                         tunnel_reply_t *reply);
 probex_status_t tunnel_arm_periodic_dump_handle(const probex_session_t *session, const tunnel_frame_t *request,
                                                 tunnel_reply_t *reply);
 probex_status_t tunnel_arm_rtt_handle(const probex_session_t *session, const tunnel_frame_t *request,

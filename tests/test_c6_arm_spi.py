@@ -113,7 +113,7 @@ static int spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t
    if(t->flags&SPI_TRANS_VARIABLE_CMD){
      int cmd_len=((spi_transaction_ext_t*)t)->command_bits;
      assert(t->flags==(SPI_TRANS_VARIABLE_CMD|SPI_TRANS_USE_RXDATA));
-     assert((cmd_len==8||cmd_len==9)&&(t->rxlength==4||t->rxlength==5));
+     assert((cmd_len==8||cmd_len==9||cmd_len==10)&&(t->rxlength==4||t->rxlength==5));
      phase_len[phase_count]=cmd_len;
      phase_drive[phase_count]=true;
      mosi[phase_count++]=t->cmd;
@@ -220,6 +220,36 @@ static uint32_t esp_cpu_get_cycle_count(void){
  return ticks;
 }
 #endif
+#if CONFIG_PROBEX_SWD_DEDIC_WRITE
+/* Model only the handoff and assembly entry points. All SPI phases below
+ * still pass through the actual board code, including fallback writes. */
+static struct {unsigned clk,data,input,output_bit;} s_dedic={4,8,1,3};
+static bool allow_dedic, write_result;
+static unsigned starts, finishes, writes;
+static const uint8_t *expected_source;
+static void swd_dedic_prepare(unsigned hz,bool high){allow_dedic=false;}
+static void swd_dedic_release(void){}
+static bool swd_dedic_begin(void){starts++;return allow_dedic;}
+static void swd_dedic_end(void){finishes++;}
+static bool swd_dedic_read_burst(unsigned c,unsigned d,unsigned in,uint8_t *p,unsigned words){
+ assert(c==4 && d==8 && in==1 && p && words==1);
+ *p=42;
+ return write_result;
+}
+static unsigned dap_header,dap_ack;
+static bool swd_dedic_dap_read(unsigned c,unsigned d,unsigned in,uint32_t *v,
+                               unsigned header,unsigned out,uint8_t *ack){
+ assert(c==4&&d==8&&in==1&&out==3&&header==dap_header);
+ *ack=dap_ack;
+ if(write_result)*v=0x12345678;
+ return write_result;
+}
+static bool swd_dedic_write_burst(unsigned c,unsigned d,unsigned in,const uint8_t *p,
+                                   unsigned words,unsigned out){
+ assert(c==4&&d==8&&in==1&&out==3&&p==expected_source&&words==5);
+ writes++;return write_result;
+}
+#endif
 #include "esp_arm.c"
 #undef esp_fast_gpio_set
 #undef esp_fast_gpio_output
@@ -315,11 +345,17 @@ static void check_swd_burst(void){
  uint32_t data[words];
  reset_swd(1);
  for(unsigned i=0;i<words;i++){
-   spi_reply(4*i+1,1,0x10203040U+i);
+   spi_reply((CONFIG_PROBEX_SWD_BURST_IDLE?3:4)*i+1,1,0x10203040U+i);
  }
  assert(probex_swd_mem_ap_burst(words,NULL,(void*)data));
  int reads=swd_transfers;
- assert(reads==words*(request_transfers+2));
+ if(CONFIG_PROBEX_SWD_BURST_IDLE){
+   assert(reads==2*words+1 && phase_count==3*words+1);
+   for(unsigned i=0;i<words;i++){
+     assert(phase_len[3*i]==(i?10:8) && mosi[3*i]==(i?0x27c:0x9f));
+   }
+   assert(phase_len[3*words]==2 && !mosi[3*words]);
+ }else assert(reads==words*(request_transfers+2));
  reset_swd(1);
  for(unsigned i=0;i<words;i++)phase_data[3*i+1]=1;
  assert(probex_swd_mem_ap_burst(words,(void*)data,NULL));
@@ -330,6 +366,46 @@ static void check_swd_burst(void){
  reset_swd(1);phase_data[4]=2; /* WAIT on the second write */
  assert(!probex_swd_mem_ap_burst(words,(void*)data,NULL)&&phase_count==6);
  assert(phase_len[5]==8&&!mosi[5]);
+#if CONFIG_PROBEX_SWD_DEDIC_WRITE
+ /* Declined handoffs above must keep using SPI2. A failed assembly burst
+  * may already have committed writes and must never be replayed. */
+ assert(starts==3&&!finishes&&!writes);
+ allow_dedic=true;
+ expected_source=(const uint8_t *)data+1;
+ reset_swd(1);
+ assert(probex_swd_mem_ap_burst(1,expected_source,NULL));
+ assert(starts==3&&phase_count==3&&mosi[0]==0xbb);
+ for(unsigned ok=0;ok<=1;ok++){
+   reset_swd(1);write_result=ok;
+   assert(probex_swd_mem_ap_burst(5,expected_source,NULL)==write_result);
+   assert(starts==4+ok&&finishes==1+ok&&writes==1+ok&&!phase_count&&!swd_transfers);
+ }
+ uint8_t sample[4]={0};
+ assert(probex_swd_sample_acquire());
+ assert(probex_swd_sample_post(NULL) && probex_swd_sample_post(sample) && sample[0]==42);
+ write_result=false;
+ assert(!probex_swd_sample_post(sample) && !swd_transfers);
+ probex_swd_sample_release();
+ assert(starts==6 && finishes==3);
+ probex_swd_batch_enable();
+ uint32_t value=0;
+ uint8_t response;
+ for(unsigned req=0;req<16;req++)if(req&2){
+   dap_header=0x81|(req<<1)|(((req^(req>>1)^(req>>2)^(req>>3))&1)<<5);
+   dap_ack=1;write_result=true;
+   assert(probex_swd_exchange(req,&value,&response)&&response==1&&value==0x12345678);
+   write_result=false;
+   for(dap_ack=0;dap_ack<8;dap_ack++){
+     assert(probex_swd_exchange(req,&value,&response)==(dap_ack==2||dap_ack==4));
+     assert(response==dap_ack&&!swd_transfers);
+   }
+ }
+ reset_swd(1);
+ assert(probex_swd_exchange(18,&value,&response)&&swd_transfers);
+ s_dap_batch=false;
+ allow_dedic=false;
+ assert(!probex_swd_sample_acquire());
+#endif
 }
 static void check_swd_gpio(unsigned hz){
  uint8_t a;uint32_t v=0;
@@ -494,13 +570,17 @@ class C6ArmSpi(unittest.TestCase):
                         path.parent.mkdir(exist_ok=True, parents=True)
                         path.touch()
             (root/"main.c").write_text(MOCK+'\n#include "swd_wire.c"\n'+CASES)
-            for combine, fast, diag in ((0, 0, False), (1, 0, False), (0, 1, False), (1, 1, False),
-                                        (0, 0, True), (1, 1, True)):
-                with self.subTest(combine=combine, fast=fast, diag=diag):
+            for combine, fast, diag, dedic in ((0, 0, False, 0), (1, 0, False, 0), (0, 1, False, 0),
+                                               (1, 1, False, 0), (1, 1, False, 1),
+                                               (0, 0, True, 0), (1, 1, True, 0)):
+                with self.subTest(combine=combine, fast=fast, diag=diag, dedic=dedic):
                     subprocess.run(["cc","-std=c11","-O2","-Werror=implicit-function-declaration",
                                     "-fsanitize=undefined","-fno-sanitize-recover=undefined",
                                     f"-DCONFIG_PROBEX_SWD_COMBINE_REQUEST_ACK={combine}",
                                     f"-DCONFIG_PROBEX_SWD_SPI_FAST={fast}",
+                                    f"-DCONFIG_PROBEX_SWD_DEDIC_READ={dedic}",
+                                    f"-DCONFIG_PROBEX_SWD_DEDIC_WRITE={dedic}",
+                                    f"-DCONFIG_PROBEX_SWD_BURST_IDLE={int(combine and fast and not diag)}",
                                     *(["-DPROBEX_SWD_DIAGNOSTICS=1"] if diag else []),
                                     "main.c","-o","test"], cwd=root, check=True)
                     subprocess.run(["./test"], cwd=root, check=True)

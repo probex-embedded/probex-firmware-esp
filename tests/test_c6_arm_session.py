@@ -106,9 +106,8 @@ static bool esp_parlio_wire_xfer(esp_parlio_wire_t *p,size_t n,bool cap,unsigned
 uint32_t probex_board_jtag_half_period_cycles(uint32_t);
 bool probex_board_jtag_clock_supported(uint32_t);
 bool probex_board_jtag_execute(const uint8_t*,uint8_t*,size_t,uint32_t,uint32_t);
-#define SWD_NO_ACK 7
-extern bool swd_wire_packet(unsigned,uint8_t,uint32_t*,uint8_t*,unsigned,bool);
 """
+    low += (CORE / "swd_wire.h").read_text()
     state = r"""
 typedef struct {uint32_t clock_hz,profile_clock_hz,half_period_cycles;bool acquired;} jtag_gpio_state_t;
 static jtag_gpio_state_t s_jtag;

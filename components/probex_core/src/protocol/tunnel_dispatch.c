@@ -240,7 +240,7 @@ static const tunnel_descriptor_t s_tunnels[] = {
     [PROBER_TUNNEL_JTAG] = {tunnel_jtag_handle, JTAG_TUNNEL_MAJOR, JTAG_TUNNEL_MINOR, 0U},
     [PROBER_TUNNEL_ARM] = {
 #if PROBEX_ENABLE_ARM
-        tunnel_arm_handle, 1U, 1U, 0U,
+        tunnel_arm_handle, 1U, 3U, 0U,
 #else
         NULL, 0U, 0U, 0U,
 #endif
@@ -464,6 +464,18 @@ static bool submit_pending_frame(void)
  * headers wait before the parser consumes any part of the next command. */
 static bool same_wire_request(const uint8_t *data, size_t available)
 {
+    /* A wrapped MEM_WRITE can leave a complete header in the parser.
+     * The next span starts with payload, so classify it by the saved header.
+     * Keep the TX drain barrier for partial headers and changes of operation. */
+    if (s_parser.header_used == PROBER_FRAME_HEADER_SIZE &&
+        s_submitted_stream_tunnel == PROBER_TUNNEL_ARM &&
+        s_submitted_opcode == ARM_OP_MEM_WRITE &&
+        s_parser.frame_bytes[0] == PROBER_TUNNEL_ARM &&
+        s_parser.frame_bytes[1] == PROBER_FRAME_REQUEST &&
+        probex_load_le16(s_parser.frame_bytes + 2U) != 0U &&
+        s_parser.frame_bytes[6] == ARM_OP_MEM_WRITE &&
+        s_parser.frame_bytes[7] == 0U)
+        return true;
     if (s_parser.header_used || available < PROBER_FRAME_HEADER_SIZE ||
         data[0] != s_submitted_stream_tunnel)
         return false;
@@ -477,6 +489,8 @@ static bool same_wire_request(const uint8_t *data, size_t available)
     case PROBER_TUNNEL_WCH:
         return true; /* SDI register operations require a configured SDI owner. */
     case PROBER_TUNNEL_ARM:
+        if ((op == ARM_OP_RTT_STREAM || op == ARM_OP_SAMPLE_STREAM) && s_submitted_opcode == op)
+            return true;
         if (op == ARM_OP_MEM_READ || op == ARM_OP_MEM_WRITE)
             return s_submitted_opcode == ARM_OP_MEM_READ || s_submitted_opcode == ARM_OP_MEM_WRITE;
         return op == ARM_OP_RTT && (s_submitted_opcode == ARM_OP_RTT || s_submitted_opcode == ARM_OP_STRICT_DUMP);
@@ -954,7 +968,9 @@ void probex_protocol_engine_poll(void (*sample_poll)(bool wait))
         const bool stream_data = supports_streams &&
                                  status == PROBER_STATUS_OK && autonomous_stream_opcode(request_opcode);
         const bool write_receipt = write_stream && reply->body_length == 8U;
-        if (stream_data) {
+        if (stream_data || (status == PROBER_STATUS_OK && request.tunnel_id == PROBER_TUNNEL_ARM &&
+                            (request_opcode == ARM_OP_RTT_STREAM || request_opcode == ARM_OP_SAMPLE_STREAM) &&
+                            request.body_length != 0U)) {
             s_stream_tag = request.tag;
         }
         response_flags = stream_data ? PROBER_FRAME_STREAM : PROBER_FRAME_RESPONSE;

@@ -62,7 +62,7 @@ static probex_board_info_t s_board_info = {
 #endif
 };
 
-const probex_board_info_t *probex_board_info(void)
+IRAM_ATTR const probex_board_info_t *probex_board_info(void)
 {
     return &s_board_info;
 }

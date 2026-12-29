@@ -56,6 +56,9 @@ idf.py -B build-c6 -DSDKCONFIG=build-c6/sdkconfig build
 | `PROBEX_MAX_WIRE_PAYLOAD` | `4092` | Max ProbeX body bytes per frame |
 | `PROBEX_ENGINE_CORE` | `-1` | No core selection is needed on C6 |
 | `PROBEX_SWD_SPI_FAST` | `y` | Use the SPI2 FIFO directly. Disable to run ESP-IDF polling transactions. |
+| `PROBEX_SWD_BURST_IDLE` | `y` | With direct FIFO and combined ACK, prefix the next MEM-AP read request with the preceding read's two idle clocks. The last read retains its trailing idle. |
+| `PROBEX_SWD_DEDIC_READ` | `y` when available | Use dedicated GPIO for consecutive DRW reads and fixed-address sampling at 20 MHz. Disable for the SPI2 baseline. |
+| `PROBEX_SWD_DEDIC_WRITE` | `y` with dedicated reads | Use dedicated GPIO for multiword DRW writes at 20 MHz. Disable to retain SPI2 writes alongside dedicated reads. |
 | `PROBEX_SWD_DIAGNOSTICS` | `n` | Keep SWD ACK counters and the first error in RAM for bench tests. |
 | `PROBEX_SWD_COMBINE_REQUEST_ACK` | `y` | Send the SWD request and receive ACK in one SPI2 transaction. Disable for a two-transaction baseline |
 | `PROBEX_TWOWIRE_SPI` | `y` | Use SPI2 with PCNT for cJTAG and SPI2 for RVSWD. Disable for the GPIO paths up to 1 MHz. |
@@ -114,7 +117,17 @@ Run `python3 tests/test_c6_twowire_spi.py`, `python3 tests/test_c6_rvswd.py` and
 
 In three-wire mode, SPI2 sends the 8-bit request header LSB first in the [SPI command phase](https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/peripherals/spi_master.html#command-and-address-phases). One optional leading idle clock extends the command to 9 bits. The probe releases SWDIO and samples four clocks for reads (turnaround and three ACK bits) or five for writes (one more turnaround). There are no dummy clocks. Firmware checks ACK and ORUNDETECT before deciding whether to transfer data. A failed SPI transaction ends the exchange without replaying the request.
 
-SWD packets and raw sequences use SPI2 at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+SPI2 supports SWD packets and raw sequences at all 13 rates. The divider rounds up from the 80 MHz source to keep the nominal frequency within the request. See the [protocol guide](PROTOCOL.md) for the resulting rates. Static `SWJ_PINS` acquires GPIO separately. If SPI2 initialization fails, requests up to 1 MHz can fall back to slower GPIO.
+
+The dedicated GPIO path requires a fixed 160 MHz CPU, GPIO6/7, fast SPI2 and diagnostics off. SPI2 handles setup, ordinary single-word accesses, the first posted read of a sequential burst, RDBUFF and sticky status. Multiword DRW bursts and fixed-address sampling switch the pads. If the handoff fails before a burst, SPI2 handles the whole burst. The IRAM assembly loops mask interrupts for up to four words, restore the saved MIE bit between groups and check cancellation before each group. Tail groups need no padding.
+
+For single-address 32-bit sampling at 20 MHz, both periodic requests and continuous streams disable address increment and acquire the pads once per group of posted reads. Each timestamp triggers one IRAM assembly read with its own interrupt guard. The probe discards the initial response, stores each subsequent response in the preceding record and returns to SPI2 for the final RDBUFF read. A failed transfer ends the group without replay. The requested period is a minimum interval. Use the returned timestamps to measure jitter and gaps from TCP backpressure.
+
+Reads assemble the previous sample while clocking the next bit and store only parity-checked words. Writes calculate parity during the request header. Only an OK ACK followed by turnaround enables the data phase. The probe sends 32 bits LSB first, parity and two low idle bits. An error stops the burst without replay because earlier writes may have taken effect. The write loop targets eight instruction slots per data bit. The 20 MHz waveform and 1 MB/s write throughput still need hardware validation.
+
+ESP-IDF loads the SWD MEM-AP burst loops, packet handling and SPI2 wire functions into IRAM at boot. Session setup and networking still depend on flash. After the default C6 build, run `python3 tests/check_swd_iram.py build-c6/probex_esp.elf --dedicated --write` in the ESP-IDF environment to check the linked sections.
+
+C6 defaults enable both lwIP IRAM options and use a 16,400-byte TCP receive window for four full frames (8-byte header plus 4,092-byte body each). For consecutive Arm MEM_WRITE requests, the dispatcher uses a complete saved header to recognize body fragments across RX spans without waiting for the prior TCP acknowledgment. Partial headers and operation changes retain their existing checks. For existing sdkconfig files, check `CONFIG_LWIP_TCP_WND_DEFAULT`, `CONFIG_LWIP_IRAM_OPTIMIZATION` and `CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION`.
 
 With `CONFIG_PROBEX_SWD_SPI_FAST` enabled, ESP-IDF acquires SPI2 and sets up the clock and pins. SWD accesses the FIFO while it owns the bus. Each phase waits for UPDATE and USR to finish. A 10 ms timeout blocks subsequent transfers until reacquisition. TX lengths with a one-bit remainder modulo eight still use the driver's one-bit command followed by data. The packet engine checks each ACK before starting the write data phase. The FIFO path and request combining can be disabled independently.
 
