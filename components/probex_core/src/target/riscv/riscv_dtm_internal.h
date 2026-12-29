@@ -44,7 +44,7 @@ probex_status_t dtm_cjtag_finish_sample(riscv_dtm_dmi_pipeline_t *pipeline, risc
                                        riscv_dtm_dmi_result_t *sbcs);
 #endif
 
-#define RISCV_JTAG_IR_LENGTH 5U
+#define RISCV_JTAG_MIN_IR_BITS 5U
 #define RISCV_JTAG_IR_IDCODE 0x01U
 #define RISCV_JTAG_IR_DTMCS  0x10U
 #define RISCV_JTAG_IR_DMI    0x11U
@@ -78,16 +78,19 @@ probex_status_t dtm_cjtag_finish_sample(riscv_dtm_dmi_pipeline_t *pipeline, risc
 
 typedef struct riscv_dtm_context {
     riscv_dtm_info_t info;
-    bool current_ir_valid;
+    uint8_t tap_count;
     uint8_t idle_override;
-    uint8_t current_ir;
-    bool trailing_bypass;
-    uint8_t reserved[4];
+    uint8_t current_ir; /* Zero means no cached DTM instruction. */
+    uint8_t ir_bits;
+    uint8_t active_tap; /* DR offset, in BYPASS bits from TDO. */
+    uint8_t ir_offset;
+    uint8_t dtm_ir_bits;
+    uint8_t reserved;
 } riscv_dtm_context_t;
 
 PROBER_LAYOUT_ASSERT_SIZE(riscv_dtm_context_t, 32U);
 PROBER_LAYOUT_ASSERT_ALIGN(riscv_dtm_context_t, 4U);
-PROBER_LAYOUT_ASSERT_OFFSET(riscv_dtm_context_t, current_ir_valid, 24U);
+PROBER_LAYOUT_ASSERT_OFFSET(riscv_dtm_context_t, tap_count, 24U);
 PROBER_LAYOUT_ASSERT_NO_TAIL_PADDING(riscv_dtm_context_t, reserved);
 
 /* An IR admission also covers cached-IR DMI activity. Keep this outside the

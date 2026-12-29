@@ -80,6 +80,7 @@
  * [item status, value LE64]. Value is zero for writes and failed reads. */
 #define RISCV_DEBUG_OP_CSR_BATCH 0x39U
 #define RISCV_DEBUG_CSR_BATCH_MAX 16U
+#define RISCV_DEBUG_OP_GET_JTAG_CHAIN 0x41U
 #define RISCV_DEBUG_OP_WAIT_STOP_SNAPSHOT 0x3EU /* Capability bit 63. */
 #define RISCV_DEBUG_OP_DM_WALK 0x3DU /* Capability bit 62. */
 #define RISCV_DEBUG_OP_STOP_SNAPSHOT 0x3CU /* Capability bit 61. */

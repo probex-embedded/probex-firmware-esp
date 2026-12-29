@@ -4,7 +4,7 @@
 #include <string.h>
 
 typedef struct { unsigned nonce, limit; bool arm_memory_queued; } probex_session_t;
-typedef struct tunnel_frame { uint16_t body_length; uint8_t body[100]; uint8_t opcode, tunnel_id; } tunnel_frame_t;
+typedef struct tunnel_frame { uint16_t body_length; uint8_t body[100]; uint8_t opcode, tunnel_id, flags; } tunnel_frame_t;
 typedef struct tunnel_reply { uint8_t opcode, status; uint16_t body_length; uint8_t body[100]; } tunnel_reply_t;
 typedef struct { unsigned generation, clock_hz; bool configured; } debug_transport_status_t;
 
@@ -94,6 +94,9 @@ static bool batch_word(batch_access_t *access, uint8_t request, uint32_t *value)
         if ((select_lo & 0xfff) == 0xdf0) {
             assert(request == AP_IDR_R || request == AP_CFG_R);
             posted = request == AP_IDR_R ? 0x00010001 : AP_CFG_LONG_ADDRESS;
+        } else if ((select_lo & 0xfff) == 0xd10) {
+            assert(!mock_jtag && (request == AP_BD0_R || request == AP_BD1_W || request == AP_BD2_R));
+            posted = core_word(tar + (request & 12U), request == AP_BD1_W, *value);
         } else {
             assert((select_lo & 0xfff) == 0xd00);
             switch (request) {
@@ -127,3 +130,19 @@ static bool batch_word(batch_access_t *access, uint8_t request, uint32_t *value)
     }
     return true;
 }
+
+// Exercise posted APv2 BD reads on SWD. APSEL and JTAG use the scalar fallback.
+static bool s_mem_ap_open, s_window_active;
+static const struct { bool arm_core_banked_reads; } board = {true};
+#define probex_board_info() (&board)
+#define arm_dap_window_begin(hz, ...) ((void)(hz), PROBER_STATUS_UNAVAILABLE)
+#define arm_dap_window_end() (assert(false), PROBER_STATUS_IO_FAULT)
+#define arm_dap_window_read(...) (assert(false), PROBER_STATUS_IO_FAULT)
+#define dap_sequences_ready() false
+#define swd_fault() PROBER_STATUS_IO_FAULT
+static bool dap_word(uint8_t request, uint32_t *value)
+{
+    batch_access_t access = {0};
+    return batch_word(&access, request, value);
+}
+static bool dap_write(uint8_t request, uint32_t value) { return dap_word(request, &value); }

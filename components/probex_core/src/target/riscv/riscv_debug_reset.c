@@ -196,7 +196,8 @@ static bool gpcr_shift(const riscv_gpcr_reset_t *params, uint32_t written, uint3
     uint8_t data[4];
     uint8_t result[4];
 
-    if (params->ir_bits == 0U || params->ir_bits > 16U || params->address_bits == 0U || params->address_bits > 32U) {
+    if (!riscv_dtm_single_tap() || params->ir_bits == 0U || params->ir_bits > 16U ||
+        params->address_bits == 0U || params->address_bits > 32U) {
         return false;
     }
     /* The GPCR address DR is right-aligned and the 32-bit data DR is scanned
@@ -226,6 +227,10 @@ probex_status_t riscv_debug_gpcr_assert(const riscv_gpcr_reset_t *params, riscv_
         return PROBER_STATUS_INVALID_ARGUMENT;
     }
     status = rd_refresh_dm_info();
+    /* START can precede discovery. Refuse raw private scans before arming
+     * cleanup, which would otherwise try the same scans on release. */
+    if (status == PROBER_STATUS_OK && !riscv_dtm_single_tap())
+        return PROBER_STATUS_UNAVAILABLE;
     if (status == PROBER_STATUS_OK) {
         status = rd_wait_abstract_idle(NULL);
     }

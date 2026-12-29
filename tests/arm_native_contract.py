@@ -30,10 +30,10 @@ def build(src, work):
     # C6 shares its synchronous RTT transfer helpers with the SWD producer.
     # Compile its real stream interface, but fail if these vectors register a stream.
     stream = []
-    if 'ARM_OP_RTT_STREAM' in monitor:
+    if 'rtt_stream_t' in monitor:
         control = (protocol / 'tunnel_control.h').read_text()
         stream = [
-            next(line for line in ops.splitlines() if line.startswith('#define ARM_OP_RTT_STREAM ')),
+            next(line for line in ops.splitlines() if line.startswith('#define ARM_OP_SAMPLE_STREAM ')),
             next(line for line in control.splitlines() if line.startswith('#define CONTROL_OP_RESET_SESSION ')),
             'typedef unsigned probex_rt_source_t;',
             without_includes((src / 'runtime/probex_stream.h').read_text()),
@@ -53,13 +53,16 @@ def build(src, work):
         next(line for line in ops.splitlines() if line.startswith('#define ARM_OP_NATIVE_DEBUG ')),
         between(header, '#define ARM_DAP_BATCH_TRANSFER_CLOCKS', '/** Extended MEM-AP'),
         between(dap, '#define DP_ABORT_W', '#define MEM_AP_TAR_WINDOW_BYTES'),
-        between(dap, 'typedef struct batch_access', 'static bool batch_word('),
+        between(dap, 'typedef struct batch_access', 'enum {\n    STAGE_DP'),
+        between(dap, 'enum {\n    STAGE_DP', 'static uint8_t wire_stage('),
+        between(dap, 'static void record_failure(', 'static bool pending_ap_request('),
         '#include "mock.h"',
-        between(dap, 'static bool batch_write(', 'static probex_status_t batch_fault('),
+        between(dap, 'static bool batch_write(', 'static probex_status_t batch_wait_restore('),
         between(dap, 'static bool batch_dp_version(', 'probex_status_t arm_dap_prepare_legacy_tar_high('),
         between(dap, 'static bool batch_apv2_select(', 'probex_status_t arm_dap_batch_apv2('),
         next(line for line in ops.splitlines() if line.startswith('#define ARM_CORE_APV2_TAG ')),
         between(dap, 'static probex_status_t apv2_open(', 'probex_status_t arm_dap_batch_extended_mem('),
+        between(dap, 'static bool finish_swd_write(', 'probex_status_t arm_dap_window_begin('),
         without_includes(native),
         between(monitor, '#define ARM_RTT_REQUEST_SIZE', 'static uint64_t arm_monitor_ticks('),
         *stream,

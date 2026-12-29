@@ -84,7 +84,7 @@ src += functions(jtag, "esp_jtag_parlio_execute_raw", "jtag_tick_gpio", "pack_sy
                  "sba_burst_allowed", "probex_wire_jtag_sba_burst", "probex_board_jtag_bind_dmi_stream_backend")
 internal = rv / "riscv_dtm_internal.h"
 defs = internal.read_text()
-src += defs[defs.index("#define RISCV_JTAG_IR_LENGTH"):defs.index("extern riscv_dtm_context_t")]
+src += defs[defs.index("#define RISCV_JTAG_MIN_IR_BITS"):defs.index("extern riscv_dtm_context_t")]
 src += r"""
 static riscv_dtm_context_t g_dtm;
 static uint32_t g_dtm_activity_epoch, g_dtm_rtt_dmi_idle;

@@ -343,16 +343,18 @@ typedef struct riscv_debug_register_batch {
     uint32_t next_abstractcs;
     probex_status_t pipeline_error;
 } riscv_debug_register_batch_t;
-#ifdef PROBEX_JTAG_FRAME_DMA
-/** Try a contiguous RV32 GPR snapshot on a qualified halted target.
- * @param[in] first First abstract register number.
- * @param[in] count Number of consecutive GPRs, or 34 for x0..x31, DPC and mstatus.
+#if defined(PROBEX_JTAG_FRAME_DMA) || defined(PROBEX_DM_CAPTURE_PIPELINE)
+#define PROBEX_RV32_REGISTER_PIPELINE 1
+#define RISCV_DEBUG_SNAPSHOT_REGS 34U /* RV32 GPRs plus DPC and mstatus */
+/** Try an ordered RV32 register snapshot on a qualified halted target.
+ * @param[in] regs Abstract register numbers in request order.
+ * @param[in] count Number of entries.
  * @param[out] values Storage for count values, valid for successful items only.
  * @param[out] errors Storage for count individual statuses.
  * @param[out] handled False on a clean decline before any register command.
  * @return Snapshot status. Only fall back on success with handled false.
  */
-probex_status_t riscv_debug_try_gpr_reads(uint16_t first, unsigned count, uint32_t *values,
+probex_status_t riscv_debug_try_gpr_reads(const uint16_t *regs, unsigned count, uint32_t *values,
                                          probex_status_t *errors, bool *handled);
 #endif
 /** Prepare a read snapshot for the current transport and selected halted hart.

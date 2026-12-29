@@ -122,53 +122,65 @@ probex_status_t dtm_select_ir(uint8_t instruction)
         g_dtm_rtt_dmi_bound = false;
     }
     ++g_dtm_activity_epoch;
-    if (g_dtm.current_ir_valid && (g_dtm.current_ir == instruction)) {
+    if (g_dtm.current_ir == instruction) {
         return PROBER_STATUS_OK;
     }
 
-    /* The DTM is nearest TDO. Shift its five instruction bits first,
-     * followed by the five all-ones bits for the companion's BYPASS. */
-    uint8_t tdi[2] = { instruction, 0U };
-    size_t bits = RISCV_JTAG_IR_LENGTH;
-    if (g_dtm.trailing_bypass) {
-        tdi[0] |= 0xe0U;
-        tdi[1] = 3U;
-        bits += 5U;
+    /* The DTM instruction is zero-extended across its entire IR. All
+     * instructions on both sides of it are all-ones BYPASS. */
+    uint8_t tdi[RISCV_JTAG_MAX_CHAIN_IR_BITS / 8U];
+    uint8_t tdo[sizeof(tdi)];
+    const unsigned bits = g_dtm.ir_bits ? g_dtm.ir_bits : RISCV_JTAG_MIN_IR_BITS;
+    tdi[0] = instruction;
+    if (bits > RISCV_JTAG_MIN_IR_BITS) {
+        probex_memset(tdi, 0xff, sizeof(tdi));
+        unsigned opcode = instruction;
+        for (unsigned i = 0U; i < g_dtm.dtm_ir_bits; ++i, opcode >>= 1U) {
+            const unsigned bit = g_dtm.ir_offset + i;
+            if (!(opcode & 1U))
+                tdi[bit / 8U] &= (uint8_t)~(1U << (bit % 8U));
+        }
     }
-    uint8_t tdo[2];
     if (!debug_transport_tap_scan_ir(tdi, tdo, bits)) {
-        g_dtm.current_ir_valid = false;
         return dtm_scan_failure_status();
     }
-
-    g_dtm.current_ir_valid = true;
     g_dtm.current_ir = instruction;
     return PROBER_STATUS_OK;
 }
 
-/* Keep the GD32VF103 BYPASS path in XIP. The single-TAP timed scanner stays in ILM. */
+/* Each other TAP consumes one BYPASS bit. TDI and TDO use the same offset
+ * from the TDO end of the chain, including whole bytes on longer chains. */
 static __attribute__((noinline)) bool scan_chain_dr(const uint8_t *tdi, uint8_t *tdo, size_t bits, uint32_t idle)
 {
-    /* The upstream companion consumes one extra TDI bit. It appears after
-     * the DTM's result on TDO, so the caller retains the original bit order. */
-    uint8_t transmit[RISCV_DMI_MAX_SCAN_BYTES + 1U] = { 0U };
-    uint8_t receive[RISCV_DMI_MAX_SCAN_BYTES + 1U];
-    size_t bytes = (bits + 7U) / 8U;
-    probex_memcpy(transmit, tdi, bytes);
-    transmit[bits / 8U] &= (uint8_t)((1U << (bits % 8U)) - 1U);
-    if (!debug_transport_tap_scan_dr_idle(transmit, receive, bits + 1U, idle)) {
+    uint8_t transmit[(RISCV_DMI_MAX_SCAN_BITS + RISCV_JTAG_MAX_CHAIN_TAPS - 1U + 7U) / 8U] = { 0U };
+    uint8_t receive[sizeof(transmit) + 1U] = { 0U };
+    const unsigned offset = g_dtm.active_tap / 8U;
+    const unsigned shift = g_dtm.active_tap % 8U;
+    const size_t bytes = (bits + 7U) / 8U;
+    const size_t end = bits + g_dtm.active_tap;
+    const uint8_t mask = (uint8_t)(0xffU >> (bytes * 8U - bits));
+
+    unsigned carry = 0U;
+    for (size_t i = 0; i < bytes; ++i) {
+        const unsigned data = i + 1U == bytes ? tdi[i] & mask : tdi[i];
+        carry |= data << shift;
+        transmit[offset + i] = (uint8_t)carry;
+        carry >>= 8U;
+    }
+    if (end > (offset + bytes) * 8U)
+        transmit[offset + bytes] = (uint8_t)carry;
+
+    if (!debug_transport_tap_scan_dr_idle(transmit, receive, bits + g_dtm.tap_count - 1U, idle))
         return false;
-    }
-    probex_memcpy(tdo, receive, bytes);
-    if ((bits % 8U) != 0U) {
-        tdo[bits / 8U] &= (uint8_t)((1U << (bits % 8U)) - 1U);
-    }
+    for (size_t i = 0; i < bytes; ++i)
+        tdo[i] = (uint8_t)(probex_load_le16(receive + offset + i) >> shift);
+    tdo[bytes - 1U] &= mask;
     return true;
 }
 
 static __attribute__((always_inline)) inline bool dtm_scan_dr_idle(const uint8_t *tdi, uint8_t *tdo, size_t bits, uint32_t idle)
 {
-    return g_dtm.trailing_bypass ? scan_chain_dr(tdi, tdo, bits, idle) : debug_transport_tap_scan_dr_idle(tdi, tdo, bits, idle);
+    return g_dtm.tap_count > 1U ? scan_chain_dr(tdi, tdo, bits, idle) : debug_transport_tap_scan_dr_idle(tdi, tdo, bits, idle);
 }
 
 static bool scan_discovery_dr(const uint8_t *tdi, uint8_t *tdo, unsigned bits)
@@ -183,7 +195,7 @@ static probex_status_t scan_dr_u32(uint32_t write_value, uint32_t *read_value)
     uint8_t tdo[4];
 
     probex_store_le32(tdi, write_value);
-    const bool ok = g_dtm.trailing_bypass ? scan_chain_dr(tdi, tdo, 32U, 0U) : scan_discovery_dr(tdi, tdo, 32U);
+    const bool ok = g_dtm.tap_count > 1U ? scan_chain_dr(tdi, tdo, 32U, 0U) : scan_discovery_dr(tdi, tdo, 32U);
     if (!ok) {
         return dtm_scan_failure_status();
     }
@@ -193,45 +205,391 @@ static probex_status_t scan_dr_u32(uint32_t write_value, uint32_t *read_value)
     return PROBER_STATUS_OK;
 }
 
+/* Keep discovery-only data out of the DMI hot path and the Cortex-M7
+ * stack region. The selection survives DMI recovery until the link changes. */
+static PROBER_NONCACHEABLE_BSS(4) struct {
+    uint32_t generation;
+    uint8_t active;
+    uint8_t count;
+    uint8_t lengths[RISCV_JTAG_MAX_CHAIN_TAPS];
+} s_jtag_selection;
+
+static PROBER_NONCACHEABLE_BSS(4) riscv_jtag_taps_t s_discovered_chain;
+
+static bool valid_ir_lengths(const uint8_t *lengths, uint8_t count)
+{
+    if (!lengths || !count || count > RISCV_JTAG_MAX_CHAIN_TAPS)
+        return false;
+    unsigned bits = 0U;
+    for (unsigned i = 0U; i < count; ++i) {
+        bits += lengths[i];
+        if (lengths[i] < 2U || bits > RISCV_JTAG_MAX_CHAIN_IR_BITS)
+            return false;
+    }
+    return true;
+}
+
+probex_status_t riscv_dtm_set_jtag_chain(uint8_t active, const uint8_t *ir_lengths, uint8_t count)
+{
+    const debug_transport_status_t link = debug_transport_get_status();
+    if (!link.configured)
+        return PROBER_STATUS_NOT_CONFIGURED;
+    if (link.type != DEBUG_TRANSPORT_JTAG_GPIO)
+        return PROBER_STATUS_UNAVAILABLE;
+    if (count == 0U && active == 0xffU) {
+        s_jtag_selection.count = 0U;
+    } else {
+        if (!valid_ir_lengths(ir_lengths, count) || active >= count ||
+            ir_lengths[active] < RISCV_JTAG_MIN_IR_BITS)
+            return PROBER_STATUS_INVALID_ARGUMENT;
+        s_jtag_selection.generation = link.generation;
+        s_jtag_selection.active = active;
+        s_jtag_selection.count = count;
+        probex_memcpy(s_jtag_selection.lengths, ir_lengths, count);
+    }
+    riscv_dtm_invalidate();
+    return PROBER_STATUS_OK;
+}
+
+static bool measure_jtag_chain(uint64_t *capture)
+{
+    /* The delay of the single zero is the combined IR length. The trailing
+     * ones select BYPASS without relying on any manufacturer's IDCODE. */
+    const unsigned marker = RISCV_JTAG_MAX_CHAIN_IR_BITS - 1U;
+    uint8_t tdi[3U * RISCV_JTAG_MAX_CHAIN_IR_BITS / 8U];
+    uint8_t tdo[sizeof(tdi)];
+    probex_memset(tdi, 0xff, sizeof(tdi));
+    tdi[marker / 8U] &= (uint8_t)~(1U << (marker % 8U));
+    if (!debug_transport_tap_scan_ir(tdi, tdo, sizeof(tdi) * 8U))
+        return false;
+
+    *capture = probex_load_le64(tdo);
+    unsigned ir_bits = 0U;
+    for (unsigned bit = marker + 1U; bit < sizeof(tdo) * 8U; ++bit) {
+        if (!(tdo[bit / 8U] & (1U << (bit % 8U)))) {
+            if (ir_bits)
+                return false;
+            ir_bits = bit - marker;
+        }
+    }
+    if (ir_bits < 2U || ir_bits > RISCV_JTAG_MAX_CHAIN_IR_BITS)
+        return false;
+    *capture &= UINT64_MAX >> (RISCV_JTAG_MAX_CHAIN_IR_BITS - ir_bits);
+
+    /* Each BYPASS register captures one zero, even on TAPs without IDCODE. */
+    if (!scan_discovery_dr(tdi, tdo, 32U))
+        return false;
+    const uint32_t bypass = probex_load_le32(tdo);
+    for (unsigned taps = 1U; taps <= RISCV_JTAG_MAX_CHAIN_TAPS; ++taps) {
+        if (bypass == (UINT32_MAX << taps) && ir_bits >= 2U * taps) {
+            g_dtm.tap_count = taps;
+            g_dtm.ir_bits = ir_bits;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Each TAP captures 01 in its two least significant IR bits. Upper bits
+ * are unspecified, so extra possible boundaries need an explicit layout. */
+static probex_status_t split_jtag_ir(riscv_jtag_taps_t *chain, uint64_t capture, const uint8_t *lengths, uint8_t n)
+{
+    const unsigned count = g_dtm.tap_count;
+    const unsigned bits = g_dtm.ir_bits;
+    if ((capture & 3U) != 1U)
+        return PROBER_STATUS_IO_FAULT;
+    if (lengths) {
+        if (n != count)
+            return PROBER_STATUS_IO_FAULT;
+        unsigned pos = 0U;
+        for (unsigned i = 0U; i < count; ++i) {
+            chain->ir[i] = lengths[i];
+            if (pos + chain->ir[i] > bits || ((capture >> pos) & 3U) != 1U)
+                return PROBER_STATUS_IO_FAULT;
+            pos += chain->ir[i];
+        }
+        return pos == bits ? PROBER_STATUS_OK : PROBER_STATUS_IO_FAULT;
+    }
+    unsigned start = 0U, tap = 0U;
+    if (count > 1U) {
+        for (unsigned pos = 2U; pos + 1U < bits; ++pos) {
+            if (((capture >> pos) & 3U) == 1U) {
+                if (tap + 1U >= count)
+                    return PROBER_STATUS_RESOURCE_CONFLICT;
+                chain->ir[tap++] = pos - start;
+                start = pos;
+            }
+        }
+    }
+    chain->ir[tap] = bits - start;
+    return tap + 1U == count ? PROBER_STATUS_OK : PROBER_STATUS_IO_FAULT;
+}
+
+/* At reset each TAP contributes either an IDCODE (low bit one) or one
+ * BYPASS zero. An extra word of ones verifies the end of the chain. */
+static bool read_jtag_ids(riscv_jtag_taps_t *chain, const uint8_t first[8])
+{
+    if (g_dtm.tap_count == 1U) {
+        if (probex_load_le64(first) == UINT64_MAX - 1U)
+            return true; /* Single BYPASS TAP, no IDCODE. */
+        chain->id[0] = probex_load_le32(first);
+        return (chain->id[0] & 1U) && chain->id[0] != UINT32_MAX && probex_load_le32(first + 4U) == UINT32_MAX;
+    }
+    uint8_t tdi[4U * (RISCV_JTAG_MAX_CHAIN_TAPS + 1U)];
+    uint8_t tdo[sizeof(tdi)];
+    const size_t bytes = 4U * (g_dtm.tap_count + 1U);
+    probex_memset(tdi, 0xff, bytes);
+    if (!debug_transport_tap_reset() || !scan_discovery_dr(tdi, tdo, 8U * bytes) || memcmp(tdo, first, 8U))
+        return false;
+    /* The initial 64-bit scan covers at most two IDCODEs. Both candidate
+     * probes use this same ID list, so verify the rest independently. */
+    if (g_dtm.tap_count > 2U) {
+        uint8_t confirm[sizeof(tdi)];
+        if (!debug_transport_tap_reset() || !scan_discovery_dr(tdi, confirm, 8U * bytes) ||
+            memcmp(tdo, confirm, bytes))
+            return false;
+    }
+    unsigned pos = 0U;
+    for (unsigned i = 0U; i < g_dtm.tap_count; ++i) {
+        if ((tdo[pos / 8U] >> (pos % 8U)) & 1U) {
+            uint32_t value = probex_load_le32(tdo + pos / 8U) >> (pos % 8U);
+            if (pos % 8U)
+                value |= (uint32_t)tdo[pos / 8U + 4U] << (32U - pos % 8U);
+            if (value == UINT32_MAX)
+                return false;
+            chain->id[i] = value;
+            pos += 32U;
+        } else {
+            ++pos;
+        }
+    }
+    for (; pos < bytes * 8U; ++pos) {
+        if (!((tdo[pos / 8U] >> (pos % 8U)) & 1U))
+            return false;
+    }
+    return true;
+}
+
+static void select_jtag_tap(const riscv_jtag_taps_t *chain, unsigned tap)
+{
+    g_dtm.active_tap = tap;
+    g_dtm.ir_offset = 0U;
+    for (unsigned i = 0; i < tap; ++i)
+        g_dtm.ir_offset += chain->ir[i];
+    g_dtm.dtm_ir_bits = chain->ir[tap];
+    g_dtm.current_ir = 0U;
+}
+
+/* Confirm a 32-bit register at the selected offset. The marker shifts
+ * entirely out before Update-DR, leaving zeros in DTMCS. A short BYPASS
+ * response must not look like a valid control word. */
+static probex_status_t probe_jtag_register(uint8_t instruction, uint8_t marker, uint32_t *value)
+{
+    const uint8_t tdi[8] = { marker };
+    uint8_t tdo[8];
+    probex_status_t status = dtm_select_ir(instruction);
+    if (status != PROBER_STATUS_OK)
+        return status;
+    if (!scan_discovery_dr(tdi, tdo, 64U))
+        return PROBER_STATUS_IO_FAULT;
+    const uint64_t data = probex_load_le64(tdo);
+    const uint64_t mask = (uint64_t)UINT32_MAX << g_dtm.active_tap;
+    const uint64_t echo = (uint64_t)tdi[0] << (32U + g_dtm.tap_count - 1U);
+    if ((data & ~mask) != echo)
+        return PROBER_STATUS_UNAVAILABLE;
+    *value = (uint32_t)(data >> g_dtm.active_tap);
+    return PROBER_STATUS_OK;
+}
+
+static bool valid_dtmcs(uint32_t value)
+{
+    const unsigned abits = (value & RISCV_DTMCS_ABITS_MASK) >> 4U;
+    return (value & RISCV_DTMCS_VERSION_MASK) == RISCV_DTM_VERSION_1 &&
+           abits >= RISCV_DTM_MIN_ABITS && abits <= RISCV_DTM_MAX_ABITS;
+}
+
+/* A non-DTM TAP can also expose 32-bit registers at 0x01 and 0x10.
+ * Verify that the selected DMI has exactly the advertised width. The
+ * marker exits before Update-DR, so the operation latched is NOP. */
+static probex_status_t probe_dmi_width(unsigned abits, uint8_t marker)
+{
+    const unsigned bits = RISCV_DMI_BASE_BITS + abits + g_dtm.tap_count - 1U;
+    const uint8_t tdi[12] = { marker };
+    uint8_t tdo[sizeof(tdi)];
+    probex_status_t status = dtm_select_ir(RISCV_JTAG_IR_DMI);
+    if (status != PROBER_STATUS_OK)
+        return status;
+    if (!scan_discovery_dr(tdi, tdo, sizeof(tdi) * 8U))
+        return PROBER_STATUS_IO_FAULT;
+    for (unsigned i = bits; i < sizeof(tdi) * 8U; ++i) {
+        const unsigned j = i - bits;
+        if (((tdo[i / 8U] >> (i % 8U)) & 1U) != ((tdi[j / 8U] >> (j % 8U)) & 1U))
+            return PROBER_STATUS_UNAVAILABLE;
+    }
+    return PROBER_STATUS_OK;
+}
+
+static probex_status_t probe_jtag_dtm(uint32_t expected_id, uint8_t marker, uint8_t *abits)
+{
+    uint32_t value;
+    probex_status_t status = probe_jtag_register(RISCV_JTAG_IR_IDCODE, marker, &value);
+    if (status != PROBER_STATUS_OK)
+        return status;
+    if (value != expected_id)
+        return PROBER_STATUS_UNAVAILABLE;
+
+    /* Preserve the retry window for a DTM whose control register is
+     * still settling. Even a lone TAP must pass before a reset write. */
+    for (unsigned attempt = 0U; attempt < 4U; ++attempt) {
+        status = probe_jtag_register(RISCV_JTAG_IR_DTMCS, marker, &value);
+        if (status != PROBER_STATUS_OK)
+            return status;
+        if (valid_dtmcs(value)) {
+            *abits = (value & RISCV_DTMCS_ABITS_MASK) >> 4U;
+            return probe_dmi_width(*abits, marker);
+        }
+    }
+    if (g_dtm.tap_count == 1U && (value & RISCV_DTMCS_VERSION_MASK) != RISCV_DTM_VERSION_1)
+        return PROBER_STATUS_VERSION_MISMATCH;
+    return PROBER_STATUS_UNAVAILABLE;
+}
+
+/* Enumeration and attachment must classify the same TAPs. A manual
+ * attachment probes only its target, even when other TAPs have IDCODEs. */
+static probex_status_t inspect_jtag_chain(riscv_jtag_chain_t *chain, const uint8_t *lengths,
+                                          uint8_t count, uint8_t active, uint32_t *idcode, uint8_t *selected_abits)
+{
+    uint8_t first[8], ones[8];
+    probex_memset(chain, 0, sizeof(*chain));
+    probex_memset(ones, 0xff, sizeof(ones));
+    if (!debug_transport_tap_reset() || !scan_discovery_dr(ones, first, 64U))
+        return PROBER_STATUS_IO_FAULT;
+    *idcode = probex_load_le32(first);
+    if (*idcode == UINT32_MAX || *idcode == 0U)
+        return PROBER_STATUS_IO_FAULT;
+
+    if (!measure_jtag_chain(&chain->capture) || !read_jtag_ids(&chain->taps, first))
+        return PROBER_STATUS_IO_FAULT;
+    chain->tap_count = g_dtm.tap_count;
+    chain->ir_bits = g_dtm.ir_bits;
+    probex_status_t status = split_jtag_ir(&chain->taps, chain->capture, lengths, count);
+    if (status != PROBER_STATUS_OK)
+        return status;
+
+    for (unsigned tap = 0; tap < chain->tap_count; ++tap) {
+        if ((active != 0xffU && tap != active) || !chain->taps.id[tap] || chain->taps.ir[tap] < RISCV_JTAG_MIN_IR_BITS)
+            continue;
+        select_jtag_tap(&chain->taps, tap);
+        /* A fixed capture can imitate one marker. A transient failure on the
+         * second DTM must not turn a multi-DTM chain into an automatic choice. */
+        uint8_t first_width = 0U, second_width = 0U;
+        status = probe_jtag_dtm(chain->taps.id[tap], 0x5aU, &first_width);
+        if (status != PROBER_STATUS_OK && status != PROBER_STATUS_UNAVAILABLE && status != PROBER_STATUS_VERSION_MISMATCH)
+            return status;
+        const probex_status_t confirm = probe_jtag_dtm(chain->taps.id[tap], 0xa5U, &second_width);
+        if (confirm != status || first_width != second_width)
+            return PROBER_STATUS_IO_FAULT;
+        if (status == PROBER_STATUS_UNAVAILABLE)
+            continue;
+        if (status != PROBER_STATUS_OK)
+            return status;
+        chain->dtm_mask |= 1U << tap;
+        if (selected_abits)
+            *selected_abits = first_width; /* Used only when exactly one TAP qualifies. */
+    }
+    return PROBER_STATUS_OK;
+}
+
+probex_status_t riscv_dtm_query_jtag_chain(riscv_jtag_chain_t *chain, const uint8_t *ir_lengths, uint8_t count)
+{
+    const debug_transport_status_t link = debug_transport_get_status();
+    if (!link.configured)
+        return PROBER_STATUS_NOT_CONFIGURED;
+    if (link.type != DEBUG_TRANSPORT_JTAG_GPIO)
+        return PROBER_STATUS_UNAVAILABLE;
+    if (!chain || ((ir_lengths || count) && !valid_ir_lengths(ir_lengths, count)))
+        return PROBER_STATUS_INVALID_ARGUMENT;
+
+    uint32_t ignored;
+    debug_transport_set_compatibility_shifts(true);
+    probex_status_t status = inspect_jtag_chain(chain, ir_lengths, count, 0xffU, &ignored, NULL);
+    /* Reset the scan state and forget any cached instruction or stream.
+     * The per-generation selection is independent of this one-shot query. */
+    const bool reset = debug_transport_tap_reset();
+    riscv_dtm_invalidate();
+    if (!reset)
+        return PROBER_STATUS_IO_FAULT;
+    if (status == PROBER_STATUS_RESOURCE_CONFLICT) {
+        /* Do not publish even a partial guess about the IR layout. */
+        probex_memset(chain->taps.ir, 0, sizeof(chain->taps.ir));
+        return PROBER_STATUS_OK;
+    }
+    return status == PROBER_STATUS_VERSION_MISMATCH ? PROBER_STATUS_OK : status;
+}
+
+static probex_status_t discover_jtag_chain(uint32_t *idcode)
+{
+    riscv_jtag_chain_t chain;
+    uint8_t abits = 0U;
+    const bool manual = s_jtag_selection.count && s_jtag_selection.generation == g_dtm.info.transport_generation;
+    probex_status_t status = inspect_jtag_chain(&chain, manual ? s_jtag_selection.lengths : NULL,
+                                               manual ? s_jtag_selection.count : 0U,
+                                               manual ? s_jtag_selection.active : 0xffU, idcode, &abits);
+    if (status != PROBER_STATUS_OK)
+        return status;
+    if (!chain.dtm_mask)
+        return PROBER_STATUS_IO_FAULT;
+    if (chain.dtm_mask & (chain.dtm_mask - 1U))
+        return PROBER_STATUS_RESOURCE_CONFLICT;
+    const unsigned found = __builtin_ctz(chain.dtm_mask);
+    *idcode = chain.taps.id[found];
+    if (g_dtm.info.discovered && (g_dtm.info.abits != abits ||
+                                  memcmp(&chain.taps, &s_discovered_chain, sizeof(chain.taps)) != 0))
+        return PROBER_STATUS_IO_FAULT;
+    g_dtm.info.abits = abits;
+    s_discovered_chain = chain.taps;
+    select_jtag_tap(&chain.taps, found);
+    return dtm_select_ir(RISCV_JTAG_IR_IDCODE);
+}
+
 static __attribute__((noinline)) probex_status_t scan_reset_idcode(debug_transport_type_t type, uint32_t *idcode)
 {
-    uint8_t zero[4] = { 0U };
-    uint8_t first[4];
-    g_dtm.current_ir_valid = false;
-    g_dtm.trailing_bypass = false;
-    if (!debug_transport_tap_reset() || !scan_discovery_dr(zero, first, 32U)) {
+    g_dtm_rtt_dmi_bound = false;
+    if (type == DEBUG_TRANSPORT_JTAG_GPIO) {
+        probex_status_t status = discover_jtag_chain(idcode);
+        if (status != PROBER_STATUS_OK) {
+            (void)debug_transport_tap_reset();
+            riscv_dtm_invalidate();
+        }
+        return status;
+    }
+
+    /* cJTAG OScan1 exposes a single DTM. */
+    uint8_t zero[4] = {0}, tdo[4];
+    if (!debug_transport_tap_reset() || !scan_discovery_dr(zero, tdo, 32U))
         return dtm_scan_failure_status();
-    }
-    *idcode = probex_load_le32(first);
-
-    // GD32VF103 (GigaDevice user manual §10.2.2 and the Andes DTM IDCODE).
-    if (type == DEBUG_TRANSPORT_JTAG_GPIO && *idcode == UINT32_C(0x1000563d)) {
-        const uint8_t ones[12] = { 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU, 0xffU };
-        uint8_t chain[12];
-        if (!scan_discovery_dr(ones, chain, 96U)) {
-            return dtm_scan_failure_status();
-        }
-        if (probex_load_le32(chain) != *idcode) {
-            return dtm_scan_failure_status();
-        }
-        const uint32_t companion = probex_load_le32(chain + 4U);
-        if (companion == UINT32_C(0x790007a3)) {
-            if (probex_load_le32(chain + 8U) != UINT32_MAX) {
-                return dtm_scan_failure_status();
-            }
-            g_dtm.trailing_bypass = true;
-        }
-    }
-
-    // The DTM selects IDCODE at reset, but the companion still needs BYPASS.
-    g_dtm.current_ir_valid = !g_dtm.trailing_bypass;
+    *idcode = probex_load_le32(tdo);
+    if (*idcode == UINT32_MAX || !(*idcode & 1U))
+        return dtm_scan_failure_status();
+    g_dtm.tap_count = 1U;
+    g_dtm.active_tap = 0U;
+    g_dtm.ir_bits = g_dtm.dtm_ir_bits = RISCV_JTAG_MIN_IR_BITS;
+    g_dtm.ir_offset = 0U;
     g_dtm.current_ir = RISCV_JTAG_IR_IDCODE;
     return PROBER_STATUS_OK;
 }
 
+bool riscv_dtm_single_tap(void)
+{
+    return g_dtm.info.discovered && g_dtm.tap_count == 1U;
+}
+
 bool riscv_dtm_gd32vf103_chain(void)
 {
-    return g_dtm.info.discovered && g_dtm.trailing_bypass;
+    /* Capability bit 58 identifies this specific pair, independent of discovery. */
+    return g_dtm.info.discovered && g_dtm.tap_count == 2U && g_dtm.active_tap == 0U &&
+           g_dtm.ir_bits == 10U && g_dtm.dtm_ir_bits == 5U &&
+           g_dtm.info.idcode == UINT32_C(0x1000563d) && s_discovered_chain.id[1] == UINT32_C(0x790007a3);
 }
 
 PROBER_DEBUG_RAMFUNC
@@ -261,9 +619,13 @@ static __attribute__((noinline)) probex_status_t read_dtmcs(uint32_t *dtmcs)
         if (status != PROBER_STATUS_OK) {
             return status;
         }
-        uint32_t version = value & RISCV_DTMCS_VERSION_MASK;
-        uint32_t abits = (value & RISCV_DTMCS_ABITS_MASK) >> 4;
-        if (version == RISCV_DTM_VERSION_1 && abits >= RISCV_DTM_MIN_ABITS && abits <= RISCV_DTM_MAX_ABITS) {
+        if (valid_dtmcs(value)) {
+            /* A different shift width can turn a DMI read into a write.
+             * Never replace a measured or previously established width. */
+            if (g_dtm.info.abits && g_dtm.info.abits != ((value & RISCV_DTMCS_ABITS_MASK) >> 4U)) {
+                riscv_dtm_invalidate();
+                return PROBER_STATUS_IO_FAULT;
+            }
             update_dtmcs_info(value);
             if (dtmcs != NULL) {
                 *dtmcs = value;
@@ -331,15 +693,12 @@ probex_status_t dtm_discover_dtm(void)
         return status;
     }
     g_dtm.info.idcode = idcode;
-    if ((idcode == 0U) || (idcode == UINT32_MAX) || ((idcode & 1U) == 0U)) {
-        return PROBER_STATUS_IO_FAULT;
-    }
 
     status = read_dtmcs(&dtmcs);
     if (status != PROBER_STATUS_OK) {
         return status;
     }
-    debug_transport_set_compatibility_shifts(g_dtm.trailing_bypass || g_dtm.info.idle == 7U);
+    debug_transport_set_compatibility_shifts(g_dtm.tap_count > 1U || g_dtm.info.idle == 7U);
 
     if (g_dtm.info.dmistat != RISCV_DTM_DMI_RESPONSE_SUCCESS) {
         status = write_dtmcs_command(RISCV_DTMCS_DMIRESET, &dtmcs);
@@ -360,7 +719,7 @@ probex_status_t dtm_discover_dtm(void)
  * increasing idle clocks, rather than reducing physical TCK frequency. */
 bool dtm_fixed_dmi_scanner_eligible(void)
 {
-    if (g_dtm.info.abits != RISCV_DMI_FAST_ABITS || g_dtm.trailing_bypass)
+    if (g_dtm.info.abits != RISCV_DMI_FAST_ABITS || g_dtm.tap_count > 1U)
         return false;
     if (g_dtm.info.idle == 0U)
         return true;
@@ -1944,10 +2303,9 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
         return PROBER_STATUS_INVALID_ARGUMENT;
     }
     const debug_transport_status_t transport = debug_transport_get_status();
-    bool checked_rtt_stream = transport.clock_hz == 30000000U;
     const bool rtt_jtag_short = g_dtm_rtt_dmi_bound && g_dtm.info.version == RISCV_DTM_VERSION_1 &&
         address == 0x3cU && word_count <= 63U &&
-        transport.type == DEBUG_TRANSPORT_JTAG_GPIO && checked_rtt_stream;
+        transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
     if (!rtt_jtag_short) {
         status = dtm_discover_dtm();
         if (status != PROBER_STATUS_OK) {
@@ -2028,11 +2386,7 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
 #ifdef PROBEX_JTAG_SBA_DIRECT_TX
 
     burst_output_aligned |= address == 0x3cU && transport.type == DEBUG_TRANSPORT_JTAG_GPIO &&
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-                            transport.clock_hz == 50000000U && ((uintptr_t)data & 1U) == 0U;
-#else
                             ((uintptr_t)data & 1U) == 0U;
-#endif
 #endif
 #if defined(PROBEX_CJTAG_FRAME_SCAN)
     burst_output_aligned |= address == RISCV_DMI_SBDATA0 && transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
@@ -2042,9 +2396,6 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
 #endif
     /* Prime the verified prefetched word before the bulk SBDATA0 scans. */
     if (sba_ready && checked_read &&
-#ifndef PROBEX_JTAG_SBA_WRITE_CONTINUATION
-        transport.clock_hz == 50000000U &&
-#endif
         burst_output_aligned && packed_data && stream.backend.burst != NULL && idle_cycles <= 21U && word_count >= 16U &&
         dtm_rtt_use_dma_burst(word_count)) {
         fence_initial_data_responses = false;
@@ -2075,7 +2426,7 @@ dtm_dmi_stream_read32(uint32_t address, uint8_t *data, size_t word_count, uint32
     }
 
     word = 1U;
-    if (stream.backend.rtt_read != NULL && whole_fenced_frame && idle_cycles == 12U && protected_response_count == 3U) {
+    if (whole_fenced_frame && stream.backend.rtt_read != NULL && idle_cycles == 12U && protected_response_count == 3U) {
         const uint32_t response = stream.backend.rtt_read(&stream, data, word_count - 1U);
         if (response != 0U) {
             return response == 4U ? dtm_scan_failure_status() : stream_validate_response_fast((uint8_t)response);
@@ -2302,7 +2653,7 @@ static PROBER_DEBUG_RAMFUNC probex_status_t board_progbuf_polled(
     bool eligible = transport.type == DEBUG_TRANSPORT_JTAG_GPIO;
 #ifdef PROBEX_CJTAG_FRAME_SCAN
     const bool compact = transport.type == DEBUG_TRANSPORT_CJTAG_GPIO;
-    eligible |= compact && transport.clock_hz >= 1000000U && idle <= 18U && group_words == 4U;
+    eligible |= compact && idle <= 18U && group_words == 4U;
 #endif
     if (!eligible || idle > 32U ||
         !dtm_fixed_dmi_scanner_eligible() || address != 0x04U || poll_address != 0x16U ||
@@ -2637,26 +2988,31 @@ probex_status_t dtm_reset_dmi_pipeline(uint32_t *dtmcs)
     return status;
 }
 
-void riscv_dtm_hard_reset(void)
+probex_status_t riscv_dtm_hard_reset(void)
 {
     debug_transport_status_t transport;
-    uint32_t ignored;
-    if (dtm_synchronize_transport(&transport) != PROBER_STATUS_OK) {
-        return;
+    probex_status_t status = dtm_synchronize_transport(&transport);
+    if (status != PROBER_STATUS_OK) {
+        return status;
     }
     if (!g_dtm.info.discovered && transport.type == DEBUG_TRANSPORT_JTAG_GPIO) {
+        uint32_t ignored;
         debug_transport_set_compatibility_shifts(true);
-        if (scan_reset_idcode(transport.type, &ignored) != PROBER_STATUS_OK) {
-            (void)debug_transport_tap_reset();
-            return;
+        status = scan_reset_idcode(transport.type, &ignored);
+        if (status != PROBER_STATUS_OK) {
+            return status;
         }
     }
 
-    if (dtm_select_ir(RISCV_JTAG_IR_DTMCS) == PROBER_STATUS_OK) {
-        (void)scan_dr_u32(RISCV_DTMCS_DMIHARDRESET | RISCV_DTMCS_DMIRESET, &ignored);
+    status = dtm_select_ir(RISCV_JTAG_IR_DTMCS);
+    if (status == PROBER_STATUS_OK) {
+        status = scan_dr_u32(RISCV_DTMCS_DMIHARDRESET | RISCV_DTMCS_DMIRESET, NULL);
     }
-    (void)debug_transport_tap_reset();
+    if (!debug_transport_tap_reset() && status == PROBER_STATUS_OK) {
+        return dtm_scan_failure_status();
+    }
     riscv_dtm_invalidate();
+    return status;
 }
 
 probex_status_t riscv_dtm_verify_target_presence(uint32_t *scanned_idcode)
@@ -2670,7 +3026,7 @@ probex_status_t riscv_dtm_verify_target_presence(uint32_t *scanned_idcode)
         return status;
     }
 
-    const bool trailing_bypass = g_dtm.trailing_bypass;
+    const uint8_t active_tap = g_dtm.active_tap;
     status = scan_reset_idcode(transport.type, &idcode);
     if (scanned_idcode != NULL) {
         *scanned_idcode = idcode;
@@ -2678,9 +3034,7 @@ probex_status_t riscv_dtm_verify_target_presence(uint32_t *scanned_idcode)
     if (status != PROBER_STATUS_OK) {
         return status;
     }
-    if ((idcode == 0U) || (idcode == UINT32_MAX) || ((idcode & 1U) == 0U) ||
-        (g_dtm.info.discovered && ((idcode != g_dtm.info.idcode) || (trailing_bypass != g_dtm.trailing_bypass)))) {
-        g_dtm.current_ir_valid = false;
+    if (g_dtm.info.discovered && (idcode != g_dtm.info.idcode || active_tap != g_dtm.active_tap)) {
         riscv_dtm_invalidate();
         return PROBER_STATUS_IO_FAULT;
     }

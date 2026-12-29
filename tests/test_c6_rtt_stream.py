@@ -28,7 +28,7 @@ static uint64_t now;
 static bool blocked, reset, move_buffer, io_fault;
 static tunnel_reply_t reply;
 static probex_session_t session = {.hello_complete=true, .host_max_rx_body=4092};
-static tunnel_frame_t start = {.opcode=ARM_OP_RTT_STREAM, .tunnel_id=3, .body=body, .body_length=16};
+static tunnel_frame_t start = {.opcode=ARM_OP_SAMPLE_STREAM, .flags=ARM_STREAM_FLAG_RTT, .tunnel_id=3, .body=body, .body_length=16};
 
 uint64_t probex_pal_timer_ticks(void) {return now;}
 uint32_t probex_pal_timer_hz(void) {return 1000000;}
@@ -59,8 +59,21 @@ probex_status_t arm_dap_rtt_memory(uint32_t hz,uint8_t ap,uint32_t a,unsigned n,
     }
     return PROBER_STATUS_OK;
 }
-static int begin(void) {return tunnel_arm_rtt_handle(&session,&start,&reply);}
-static int take(void) {return probex_stream_take_ready_frame(NULL,&reply);}
+static int begin(void) {return start.opcode == ARM_OP_RTT ?
+    tunnel_arm_rtt_handle(&session,&start,&reply) : tunnel_arm_stream_handle(&session,&start,&reply);}
+static int take(void) {
+    reply.opcode=0;
+    int status=probex_stream_take_ready_frame(NULL,&reply);
+    assert(reply.opcode==ARM_OP_SAMPLE_STREAM);
+    return status;
+}
+static void check_stop(tunnel_frame_t stop) {
+    assert(probex_stream_allows_request(&stop));
+    stop.flags=ARM_STREAM_FLAG_CONTINUOUS;
+    assert(!probex_stream_allows_request(&stop));
+    stop.flags=ARM_STREAM_FLAG_RTT;
+    assert(!probex_stream_allows_request(&stop));
+}
 static unsigned posted;
 probex_status_t arm_dap_sample_begin(uint32_t hz,uint8_t ap,uint32_t a) {
     assert(hz==20000000 && ap==1 && a==128);
@@ -92,18 +105,21 @@ probex_status_t arm_dap_memory(uint32_t hz,uint8_t ap,uint32_t a,unsigned n,
     return arm_dap_rtt_memory(hz,ap,a,n,w,r);
 }
 static void samples(void) {
+    _Static_assert(ARM_OP_SAMPLE_STREAM == 0x10 && ARM_OP_SWO == 0x11, "ProbeX Arm opcodes");
+    _Static_assert(ARM_STREAM_FLAG_RTT == 0x20 && ARM_STREAM_FLAG_CONTINUOUS == 0x10, "C6 v1.4 push");
     io_fault=false;
     uint8_t req[23]={0};
     probex_store_le32(req,20000000);
     req[4]=1; req[5]=128; req[9]=4; req[11]=3;
-    tunnel_frame_t sub={.tunnel_id=3,.opcode=ARM_OP_SAMPLE_STREAM,.body=req,.body_length=17};
+    tunnel_frame_t sub={.tunnel_id=3,.opcode=ARM_OP_SAMPLE_STREAM,.flags=ARM_STREAM_FLAG_CONTINUOUS,.body=req,.body_length=17};
     tunnel_frame_t stop=sub;
-    stop.body_length=0;
+    stop.body_length=0; stop.flags=0;
     req[12]=2;
-    assert(tunnel_arm_sample_handle(&session,&sub,&reply)==PROBER_STATUS_OVERFLOW);
+    assert(tunnel_arm_stream_handle(&session,&sub,&reply)==PROBER_STATUS_OVERFLOW);
     req[12]=0;
-    assert(!tunnel_arm_sample_handle(&session,&sub,&reply));
-    assert(probex_stream_allows_request(&stop) && !probex_stream_allows_request(&start));
+    assert(!tunnel_arm_stream_handle(&session,&sub,&reply));
+    check_stop(stop);
+    assert(!probex_stream_allows_request(&start));
     blocked=true;
     for(int i=0;i<4;i++) assert(tunnel_arm_sample_poll());
     assert(posted==6 && !probex_stream_has_ready_frame());
@@ -113,17 +129,17 @@ static void samples(void) {
         for(unsigned j=0;j<3;j++) assert(probex_load_le32(reply.body+16+j*12)==3*i+j+1);
         if(!i) assert(tunnel_arm_sample_poll() && posted==9);
     }
-    assert(!tunnel_arm_sample_handle(&session,&stop,&reply));
+    assert(!tunnel_arm_stream_handle(&session,&stop,&reply));
     assert(probex_load_le32(reply.body)==2 && probex_load_le32(reply.body+4)==3);
     assert(probex_load_le32(reply.body+8)==1 && !tunnel_arm_sample_poll());
-    assert(!tunnel_arm_sample_handle(&session,&sub,&reply));
+    assert(!tunnel_arm_stream_handle(&session,&sub,&reply));
     io_fault=true;
     assert(tunnel_arm_sample_poll() && take()==PROBER_STATUS_IO_FAULT);
     assert(!probex_stream_is_active() && !reply.body_length);
     io_fault=false;
     sub.body_length=23;
     req[17]=140;req[21]=4;
-    assert(!tunnel_arm_sample_handle(&session,&sub,&reply));
+    assert(!tunnel_arm_stream_handle(&session,&sub,&reply));
     assert(tunnel_arm_sample_poll() && !take() && reply.body_length==56);
     assert(!memcmp(reply.body+16,ram+128,4) && !memcmp(reply.body+20,ram+140,4));
     probex_stream_reset();
@@ -142,9 +158,9 @@ int main(void) {
     for(unsigned route=0x20;route<=0x60;route+=0x20) {
         body[11]=route;
         assert(begin()==PROBER_STATUS_INVALID_ARGUMENT);
-        start.opcode=ARM_OP_RTT;
+        start.opcode=ARM_OP_RTT; start.flags=0;
         assert(begin()==PROBER_STATUS_LENGTH_MISMATCH);
-        start.opcode=ARM_OP_RTT_STREAM;
+        start.opcode=ARM_OP_SAMPLE_STREAM; start.flags=ARM_STREAM_FLAG_RTT;
         assert(!reads && !writes && !probex_stream_is_active());
     }
     body[10]=1;body[11]=0;
@@ -161,11 +177,14 @@ int main(void) {
     now=1000;assert(probex_stream_has_ready_frame() && !take());
     assert(reply.body_length==16 && !memcmp(reply.body+12,ram+128,4) && ram[40]==4);
     assert(probex_stream_has_ready_frame() && !take() && ram[40]==6 && writes==2);
-    tunnel_frame_t stop=start;stop.body_length=0;
-    assert(probex_stream_allows_request(&stop) && !probex_stream_allows_request(&start));
-    assert(!tunnel_arm_rtt_handle(&session,&stop,&reply));
+    tunnel_frame_t stop=start;stop.body_length=0; stop.flags=0;
+    check_stop(stop);
+    assert(!probex_stream_allows_request(&start));
+    assert(!tunnel_arm_stream_handle(&session,&stop,&reply));
+    assert(reply.opcode==ARM_OP_SAMPLE_STREAM && reply.body_length==12);
     assert(!probex_stream_is_active() && closed==1 && probex_load_le32(reply.body+8)==6);
 
+    assert(tunnel_arm_stream_handle(&session,&stop,&reply)==PROBER_STATUS_INVALID_STATE);
     ram[36]=2;ram[40]=14;
     assert(!begin() && probex_stream_has_ready_frame() && !take());
     assert(!memcmp(reply.body+12,(uint8_t[]){14,15,0,1},4) && ram[40]==2);

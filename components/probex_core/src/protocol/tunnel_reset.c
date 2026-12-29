@@ -274,6 +274,10 @@ probex_status_t tunnel_reset_handle(const tunnel_frame_t *request, tunnel_reply_
         if (!debug_transport_drive_allowed(transport.generation)) {
             return answer(reply, PROBER_STATUS_SAFETY_INTERLOCK);
         }
+#if PROBEX_ENABLE_RISCV
+        if (mechanism == 4U && riscv_dtm_context_matches(transport.generation) && !riscv_dtm_single_tap())
+            return answer(reply, PROBER_STATUS_UNAVAILABLE);
+#endif
         status = reset_transaction_start(&s_reset, now_us(), probex_load_le16(&request->body[7]), probex_load_le16(&request->body[9]),
                                          probex_load_le16(&request->body[11]), probex_load_le16(&request->body[13]),
                                          probex_load_le16(&request->body[15]), mechanism == 1U ? 0U : NDM_RESET_SETTLE_FLOOR_US);

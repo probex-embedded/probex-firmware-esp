@@ -13,13 +13,7 @@ void riscv_dtm_packed_scope_begin(bool enabled)
     g_dtm_rtt_dmi_bound = false;
     const debug_transport_status_t transport = debug_transport_get_status();
     if (!enabled || (transport.type != DEBUG_TRANSPORT_JTAG_GPIO && transport.type != DEBUG_TRANSPORT_CJTAG_GPIO) ||
-#if defined(PROBEX_CJTAG_FRAME_SCAN) && defined(PROBEX_JTAG_SBA_WRITE_CONTINUATION)
-        transport.clock_hz == 0U ||
-#elif defined(PROBEX_JTAG_SBA_WRITE_CONTINUATION)
-        (transport.type != DEBUG_TRANSPORT_JTAG_GPIO && transport.clock_hz <= 1000000U) ||
-#else
-        transport.clock_hz <= 1000000U ||
-#endif
+        !transport.configured || transport.clock_hz == 0U ||
         g_dtm_progbuf_finish_idle_floor != 0U || g_dtm_progbuf_setup_idle_floor != 0U) {
         return;
     }
@@ -101,11 +95,11 @@ static probex_status_t dmi_transaction(uint8_t operation, uint32_t address, uint
         return PROBER_STATUS_INVALID_ARGUMENT;
     }
 
+    const debug_transport_status_t transport = debug_transport_get_status();
+    if (transport.clock_hz <= 1000000U) {
+        probex_watchdog_progress();
+    }
     if (!g_dtm_rtt_dmi_bound) {
-        const debug_transport_status_t transport = debug_transport_get_status();
-        if (transport.clock_hz <= 1000000U) {
-            probex_watchdog_progress();
-        }
         if (transport.type == DEBUG_TRANSPORT_WCH_SDI) {
             ++g_dtm_activity_epoch;
             status = wch_sdi_exchange((uint8_t)address, write_data, read_data);
@@ -758,7 +752,7 @@ probex_status_t riscv_dtm_dmi_pipeline_sample_batch(riscv_dtm_dmi_pipeline_t *pi
                                                         stride, count, pipeline->additional_idle_cycles, period_cycles, late);
     } else {
         const debug_transport_status_t transport = debug_transport_get_status();
-        if (period_cycles != 0U || transport.type != DEBUG_TRANSPORT_CJTAG_GPIO || transport.clock_hz < 1000000U ||
+        if (period_cycles != 0U || transport.type != DEBUG_TRANSPORT_CJTAG_GPIO ||
             pipeline->stream.backend.scan_data_packed == NULL || pipeline->stream.backend.scan_status_packed == NULL) {
             return PROBER_STATUS_UNAVAILABLE;
         }

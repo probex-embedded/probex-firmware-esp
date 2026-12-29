@@ -177,7 +177,8 @@ probex_status_t trv_rv32_native(const probex_session_t *session, const tunnel_fr
 #define RISCV_DEBUG_WRITE_STREAM_HEADER    32U
 #define RISCV_DEBUG_WRITE_STREAM_START     (1U << 0)
 #define RISCV_DEBUG_PACED_BATCH_PERIOD_US  250U
-#define RISCV_DEBUG_PACED_PREPARE_US       125U
+/* Allow for dispatch jitter in addition to the measured SBA setup time. */
+#define RISCV_DEBUG_PACED_MARGIN_US        250U
 /* Both autonomous streams abandon themselves after this much time without
  * progress, so a host that vanishes mid-stream cannot wedge the tunnel in
  * BUSY until it explicitly cancels. Write-stream progress is an accepted
@@ -275,7 +276,8 @@ typedef struct periodic_memory_region_dump_stream {
     uint8_t access_size;
     bool buffered_paced;
     bool paced_stream;
-    uint8_t reserved[6];
+    uint8_t reserved[2];
+    uint32_t prepare_cycles;
     riscv_debug_sample_region_t regions[RISCV_DEBUG_PERIODIC_REGION_MAX];
 } periodic_memory_region_dump_stream_t;
 

@@ -408,10 +408,10 @@ static bool rtt_active(void *ctx)
     return ((rtt_stream_t *)ctx)->active;
 }
 
-static bool rtt_allow(const tunnel_frame_t *request)
+static bool stream_allow(const tunnel_frame_t *request)
 {
-    return (request->tunnel_id == PROBER_TUNNEL_ARM && request->opcode == ARM_OP_RTT_STREAM &&
-            request->body_length == 0U) ||
+    return (request->tunnel_id == PROBER_TUNNEL_ARM && request->opcode == ARM_OP_SAMPLE_STREAM &&
+            request->flags == PROBER_FRAME_REQUEST && request->body_length == 0U) ||
            (request->tunnel_id == PROBER_TUNNEL_CONTROL && request->opcode == CONTROL_OP_RESET_SESSION);
 }
 
@@ -479,13 +479,13 @@ static probex_status_t rtt_take(void *ctx, struct probex_vendor_tx_slot *slot, t
     (void)slot;
     rtt_stream_t *stream = ctx;
     probex_status_t status = stream->error;
-    reply_status(reply, ARM_OP_RTT_STREAM, status);
+    reply_status(reply, ARM_OP_SAMPLE_STREAM, status);
     if (status == PROBER_STATUS_OK)
         status = rtt_transfer(&stream->route, stream->control, stream->channel,
                               stream->limit, NULL, &stream->saved, reply);
     if (status != PROBER_STATUS_OK) {
         probex_stream_reset();
-        return reply_status(reply, ARM_OP_RTT_STREAM, status);
+        return reply_status(reply, ARM_OP_SAMPLE_STREAM, status);
     }
     ++stream->frames;
     stream->bytes += probex_load_le16(reply->body);
@@ -494,14 +494,14 @@ static probex_status_t rtt_take(void *ctx, struct probex_vendor_tx_slot *slot, t
 
 static const probex_stream_ops_t rtt_ops = {
     .name = "arm-rtt", .tunnel = PROBER_TUNNEL_ARM, .owns_debug_batch = true,
-    .allows_request = rtt_allow, .is_active = rtt_active, .has_ready_frame = rtt_ready,
+    .allows_request = stream_allow, .is_active = rtt_active, .has_ready_frame = rtt_ready,
     .take_ready_frame = rtt_take, .abort = rtt_abort, .reset = rtt_reset, .profile = monitor_profile,
 };
 
 probex_status_t tunnel_arm_rtt_handle(const probex_session_t *session, const tunnel_frame_t *request, tunnel_reply_t *reply)
 {
     const uint8_t opcode = request->opcode;
-    const bool subscribe = opcode == ARM_OP_RTT_STREAM;
+    const bool subscribe = opcode == ARM_OP_SAMPLE_STREAM;
     if (subscribe && !request->body_length) {
         if (!s_rtt.active)
             return reply_status(reply, opcode, PROBER_STATUS_INVALID_STATE);
@@ -618,13 +618,6 @@ static bool sample_active(void *ctx)
     return ((sample_stream_t *)ctx)->active;
 }
 
-static bool sample_allow(const tunnel_frame_t *request)
-{
-    return (request->tunnel_id == PROBER_TUNNEL_ARM && request->opcode == ARM_OP_SAMPLE_STREAM &&
-            !request->body_length) ||
-           (request->tunnel_id == PROBER_TUNNEL_CONTROL && request->opcode == CONTROL_OP_RESET_SESSION);
-}
-
 static probex_status_t sample_close(sample_stream_t *s)
 {
     probex_status_t status = s->error;
@@ -679,7 +672,7 @@ static probex_status_t sample_take(void *ctx, struct probex_vendor_tx_slot *slot
 
 static const probex_stream_ops_t sample_ops = {
     .name = "arm-sample", .tunnel = PROBER_TUNNEL_ARM, .owns_debug_batch = true,
-    .allows_request = sample_allow, .is_active = sample_active, .has_ready_frame = sample_ready,
+    .allows_request = stream_allow, .is_active = sample_active, .has_ready_frame = sample_ready,
     .take_ready_frame = sample_take, .abort = sample_abort, .reset = sample_reset,
     .profile = monitor_profile,
 };
@@ -749,9 +742,13 @@ bool tunnel_arm_sample_poll(void)
     return true;
 }
 
-probex_status_t tunnel_arm_sample_handle(const probex_session_t *session, const tunnel_frame_t *request,
+probex_status_t tunnel_arm_stream_handle(const probex_session_t *session, const tunnel_frame_t *request,
                                          tunnel_reply_t *reply)
 {
+    /* Only one producer can own the session. An empty request stops its owner. */
+    if (request->body_length ? request->flags == ARM_STREAM_FLAG_RTT : s_rtt.active)
+        return tunnel_arm_rtt_handle(session, request, reply);
+
     const uint8_t op = ARM_OP_SAMPLE_STREAM;
     sample_stream_t *s = &s_sample;
     if (!request->body_length) {

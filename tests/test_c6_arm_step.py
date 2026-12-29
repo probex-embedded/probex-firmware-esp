@@ -16,11 +16,16 @@ def run():
 #include <assert.h>
 #include <string.h>
 typedef struct { bool restore; } arm_dap_apv2_window_t;
-typedef enum { PROBER_STATUS_OK, PROBER_STATUS_TIMEOUT, PROBER_STATUS_INVALID_STATE } probex_status_t;
+typedef enum { PROBER_STATUS_OK, PROBER_STATUS_TIMEOUT, PROBER_STATUS_INVALID_STATE, PROBER_STATUS_UNAVAILABLE } probex_status_t;
 """
     code += src[src.index("enum {"):src.index("static arm_native_core_t s_cores")]
     code += functions(native, "set_cleanup")
     code += r"""
+// This fixture exercises scalar fallback. arm_native_contract.py covers banked transfers.
+#define ARM_CORE_APV2_TAG (UINT64_C(1) << 63U)
+#define arm_dap_core_begin(w, ...) ((void)(w), PROBER_STATUS_UNAVAILABLE)
+#define arm_dap_core_read(w, sel, ...) ((void)(sel), assert(false), PROBER_STATUS_INVALID_STATE)
+#define arm_dap_core_end(...) (assert(false), PROBER_STATUS_INVALID_STATE)
 enum scenario { NORMAL, REFUSED, RESET, STALL, CLEANUP, EXPIRED, LOST_STOP };
 static enum scenario fault;
 static unsigned steps, transfers, restores, normalizations;
