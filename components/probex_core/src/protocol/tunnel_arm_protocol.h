@@ -7,6 +7,8 @@
 
 #include "tunnel_dispatch.h"
 
+/* APSEL 0 and APv2 component 0 must never share a stop token. */
+#define ARM_CORE_APV2_TAG (UINT64_C(1) << 63U)
 #define ARM_OP_PROBE_SWD           0x01U
 #define ARM_OP_TRANSFER_SWD        0x02U
 #define ARM_OP_MEM_READ            0x03U
@@ -30,10 +32,10 @@ uint32_t tunnel_arm_native_actions(void);
 probex_status_t tunnel_arm_native_handle(const probex_session_t *session,
                                          const tunnel_frame_t *request, tunnel_reply_t *reply);
 void tunnel_arm_native_forget(void);
-void tunnel_arm_native_registers_changed(uint8_t ap);
+void tunnel_arm_native_registers_changed(uint64_t route);
 #else
 static inline void tunnel_arm_native_forget(void) {}
-static inline void tunnel_arm_native_registers_changed(uint8_t ap) { (void)ap; }
+static inline void tunnel_arm_native_registers_changed(uint64_t route) { (void)route; }
 #endif
 
 #if defined(PROBEX_ENABLE_ARM_PACED_RTT) && PROBEX_ENABLE_ARM

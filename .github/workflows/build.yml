@@ -16,6 +16,7 @@ jobs:
           for test in tests/test_c6_*.py; do
             python3 "$test"
           done
+          python3 tests/arm_native_contract.py
       - uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v6.1.1

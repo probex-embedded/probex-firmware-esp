@@ -28,7 +28,7 @@ static uint32_t core_word(uint32_t address, bool write, uint32_t value)
     }
 }
 
-static probex_session_t session = {1, 100};
+static probex_session_t session = {1, 100, false};
 static tunnel_reply_t reply;
 static void check_op(uint8_t op, uint64_t route, uint32_t token, unsigned expected, unsigned primary)
 {
@@ -62,6 +62,52 @@ static void send_op(uint8_t op, uint64_t route, uint32_t token, unsigned expecte
     check_op(op, route, token, expected, PROBER_STATUS_OK);
 }
 
+static void memory_and_rtt(void)
+{
+    tunnel_frame_t request = {.body_length = 36, .opcode = ARM_OP_MEM_WRITE};
+    uint8_t *p = request.body;
+    probex_store_le32(p, 4000000);
+    probex_store_le32(p + 4, 0x200003fc);
+    p[8] = 4;
+    p[11] = 1;
+    probex_store_le64(p + 12, base);
+    memcpy(p + 20, "abcdefghijklmnop", 16);
+    csw = 0x43800042U;
+    assert(handle_arm_dap_memory(&session, &request, &reply) == PROBER_STATUS_OK);
+    assert(csw == 0x43800042U && !memcmp(ram + 1020, p + 20, 16));
+    request.opcode = ARM_OP_MEM_READ;
+    request.body_length = 20;
+    assert(handle_arm_dap_memory(&session, &request, &reply) == PROBER_STATUS_OK);
+    assert(reply.body_length == 16 && !memcmp(reply.body, p + 20, 16));
+    request.opcode = ARM_OP_RTT;
+    probex_store_le32(p, 0x20000000);
+    probex_store_le32(p + 4, 4000000);
+    p[8] = 8;
+    p[11] = mock_jtag ? 0x40 : 0x20;
+    assert(tunnel_arm_rtt_handle(&session, &request, &reply) == PROBER_STATUS_INVALID_ARGUMENT);
+    memcpy(ram, "SEGGER RTT", 11);
+    probex_store_le32(ram + 16, 1);
+    probex_store_le32(ram + 20, 1);
+    for (unsigned down = 0; down < 2; ++down) {
+        uint8_t *desc = ram + 24 + down * 24;
+        probex_store_le32(desc + 4, 0x20000100);
+        probex_store_le32(desc + 8, 32);
+        probex_store_le32(desc + 12, down ? 28 : 4);
+        probex_store_le32(desc + 16, down ? 8 : 28);
+        memcpy(ram + 256 + 28, "abcd", 4);
+        memcpy(ram + 256, "efgh", 4);
+        p[11] = (mock_jtag ? 0x20 : 0x40) | (down ? 0x80 : 0);
+        request.body_length = down ? 28 : 20;
+        memcpy(p + 20, "ABCDEFGH", 8);
+        assert(tunnel_arm_rtt_handle(&session, &request, &reply) == PROBER_STATUS_OK);
+        assert(probex_load_le16(reply.body) == 8 && csw == 0x43800042U && !opened);
+        assert(probex_load_le32(desc + (down ? 12 : 16)) == 4);
+        if (down) assert(!memcmp(ram + 284, "ABCD", 4) && !memcmp(ram + 256, "EFGH", 4));
+        else assert(!memcmp(reply.body + 12, "abcdefgh", 8));
+    }
+    csw = initial_csw;
+}
+
 int main(void)
 {
     for (int mode = 0; mode < 2; ++mode) {
@@ -73,8 +119,9 @@ int main(void)
         csw = initial_csw;
         scratch = 0x12345678;
         steps = 0;
+        memory_and_rtt();
         send_op(0, 0, 0, 0);
-        assert(reply.body_length == 8 && probex_load_le32(reply.body + 4) == 0xffe);
+        assert(reply.body_length == 8 && probex_load_le32(reply.body + 4) == 0x1dffe);
         send_op(1, base, 0, 0);
         send_op(3, base, 1, 0);
         assert(!(dhcsr & S_HALT));

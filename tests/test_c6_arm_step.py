@@ -69,7 +69,7 @@ static probex_status_t read_word(arm_native_access_t *a, uint32_t addr, uint32_t
 static void probex_store_le32(uint8_t *out, uint32_t v) { memcpy(out, &v, 4); }
 static uint32_t probex_load_le32(uint8_t *in) { uint32_t v; memcpy(&v, in, 4); return v; }
 """
-    code += functions(native, "capture_snapshot", "step_registers")
+    code += functions(native, "capture_snapshot", "completed_step_needs_halt", "step_registers")
     code += r"""
 int main(void) {
     for (fault = NORMAL; fault <= LOST_STOP; ++fault) {

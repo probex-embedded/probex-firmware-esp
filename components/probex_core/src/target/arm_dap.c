@@ -391,7 +391,7 @@ static bool batch_mem_data(batch_access_t *access, uint32_t words[2], bool wide,
 
 /* Only the owner may touch SELECT/CSW between open and close. Keep
  * CSW protection attributes from the target or its DFP security view. */
-probex_status_t arm_dap_apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint64_t base)
+static probex_status_t apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint64_t base, bool increment)
 {
     *window = (arm_dap_apv2_window_t){.jtag = jtag};
     if ((base & 0xfffU) || (base >> 52U))
@@ -414,31 +414,44 @@ probex_status_t arm_dap_apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint
         return access.status;
     if (!(csw & 0x40U))
         return PROBER_STATUS_UNAVAILABLE;
+    window->long_address = (cfg & AP_CFG_LONG_ADDRESS) != 0U;
     window->saved_csw = csw;
+    const uint32_t mode = increment ? 0x12U : 2U;
     const uint32_t mask = 0xf37U;
-    if ((csw & mask) != 2U) {
+    if ((csw & mask) != mode) {
         window->restore = true;
-        if (!batch_write(&access, AP_CSW_W, (csw & ~mask) | 2U) ||
+        if (!batch_write(&access, AP_CSW_W, (csw & ~mask) | mode) ||
             !batch_word(&access, AP_CSW_R, &csw) || !batch_complete_ap(&access, &csw) ||
             !batch_check_status(&access))
             return access.status;
-        if ((csw & mask) != 2U)
+        if ((csw & mask) != mode)
             return PROBER_STATUS_UNAVAILABLE;
     }
-    if ((cfg & AP_CFG_LONG_ADDRESS) && !batch_write(&access, AP_TAR_HIGH_W, 0U))
+    if (!increment && window->long_address && !batch_write(&access, AP_TAR_HIGH_W, 0U))
         return access.status;
     return PROBER_STATUS_OK;
 }
 
-probex_status_t arm_dap_apv2_word(const arm_dap_apv2_window_t *window, uint32_t address,
+probex_status_t arm_dap_apv2_open(arm_dap_apv2_window_t *window, bool jtag, uint64_t base)
+{
+    const probex_status_t status = apv2_open(window, jtag, base, false);
+    window->failed = status != PROBER_STATUS_OK && status != PROBER_STATUS_UNAVAILABLE;
+    return status;
+}
+
+probex_status_t arm_dap_apv2_word(arm_dap_apv2_window_t *window, uint32_t address,
                                   uint32_t *value, bool write)
 {
+    if (window->failed)
+        return PROBER_STATUS_IO_FAULT;
     batch_access_t access = {.jtag = window->jtag, .swd_overrun = window->overrun};
     uint32_t data = write ? *value : 0U;
     if (!batch_write(&access, AP_TAR_W, address) ||
         !batch_word(&access, write ? AP_DRW_W : AP_DRW_R, &data) ||
-        !batch_complete_ap(&access, &data) || !batch_check_status(&access))
+        !batch_complete_ap(&access, &data) || !batch_check_status(&access)) {
+        window->failed = true;
         return access.status;
+    }
     if (!write)
         *value = data;
     return PROBER_STATUS_OK;
@@ -452,6 +465,127 @@ probex_status_t arm_dap_apv2_close(arm_dap_apv2_window_t *window)
     window->restore = false;
     if (!batch_restore_csw(&access, window->saved_csw) || !batch_check_status(&access))
         return access.status;
+    return PROBER_STATUS_OK;
+}
+
+/* ADIv6 IHI 0074D, MEM-AP CSW, TAR and DRW. The AP base and target
+ * address are independent. Only trust a high address after readback. */
+static probex_status_t apv2_set_high(batch_access_t *access, uint32_t high)
+{
+    uint32_t actual;
+    if (!batch_write(access, AP_TAR_HIGH_W, high) || !batch_complete_ap(access, &actual) ||
+        !batch_word(access, AP_TAR_HIGH_R, &actual) || !batch_complete_ap(access, &actual) ||
+        !batch_check_status(access))
+        return access->status;
+    return actual == high ? PROBER_STATUS_OK : PROBER_STATUS_IO_FAULT;
+}
+
+probex_status_t arm_dap_block_end(arm_dap_apv2_window_t *window, probex_status_t status)
+{
+    /* A rejected descriptor is a logical error after a completed read.
+     * Do not issue speculative CSW writes after a failed wire transaction. */
+    bool completed = status == PROBER_STATUS_OK || status == PROBER_STATUS_INVALID_STATE ||
+                     status == PROBER_STATUS_UNAVAILABLE;
+    if (completed) {
+        const probex_status_t restore = arm_dap_apv2_close(window);
+        if (restore != PROBER_STATUS_OK) {
+            status = restore;
+            completed = false;
+        }
+    }
+    if (!window->jtag) {
+        /* ADIv6 B4.1.1, minimum idle clocks before stopping SWCLK. */
+        if (completed && batch_safety() == PROBER_STATUS_OK)
+            (void)probex_swd_sequence(8U, true, 0U, NULL);
+        probex_swd_stop();
+    }
+    return status;
+}
+
+probex_status_t arm_dap_finish_apv2(arm_dap_apv2_window_t *window)
+{
+    if (window->failed) {
+        window->restore = false;
+        if (!window->jtag)
+            probex_swd_stop();
+        return PROBER_STATUS_OK; /* Caller retains the original transfer error. */
+    }
+    return arm_dap_block_end(window, PROBER_STATUS_OK);
+}
+
+probex_status_t arm_dap_block_begin(arm_dap_apv2_window_t *window, uint32_t hz,
+                                    uint64_t base, bool rtt)
+{
+    arm_dap_close_batch();
+    const bool jtag = arm_jtag_selected();
+    if (jtag) {
+        if (!arm_jtag_dap_in_idle() || !arm_jtag_uses_protocol_v1())
+            return PROBER_STATUS_UNAVAILABLE;
+    } else if (!probex_board_swd_prepare_clock(hz) || !probex_swd_start(hz)) {
+        return PROBER_STATUS_UNAVAILABLE;
+    }
+
+    probex_status_t status = apv2_open(window, jtag, base, true);
+    if (status == PROBER_STATUS_OK && rtt && window->overrun)
+        status = PROBER_STATUS_UNAVAILABLE; /* Byte edges require normal data phases. */
+    if (status == PROBER_STATUS_OK && window->long_address) {
+        batch_access_t access = {.jtag = jtag, .swd_overrun = window->overrun};
+        status = apv2_set_high(&access, 0U);
+    }
+    return status == PROBER_STATUS_OK ? status : arm_dap_block_end(window, status);
+}
+
+probex_status_t arm_dap_block_transfer(const arm_dap_apv2_window_t *window, uint64_t address,
+                                       unsigned words, const uint8_t *write, uint8_t *read)
+{
+    batch_access_t access = {.jtag = window->jtag, .swd_overrun = window->overrun};
+    const uint64_t span = (uint64_t)words * 4U;
+    if (!words || (address & 3U) || address > UINT64_MAX - (span - 1U))
+        return PROBER_STATUS_INVALID_ARGUMENT;
+    if (!window->long_address && address + (span - 1U) > UINT32_MAX)
+        return PROBER_STATUS_UNAVAILABLE;
+
+    uint32_t high = 0U;
+    while (words) {
+        const uint32_t low = (uint32_t)address;
+        if ((address >> 32U) != high) {
+            high = (uint32_t)(address >> 32U);
+            const probex_status_t status = apv2_set_high(&access, high);
+            if (status != PROBER_STATUS_OK)
+                return status;
+        }
+        /* Auto-increment is guaranteed only within this 1 KiB window.
+         * SWD AP reads are posted. JTAG already drains each request. */
+        const unsigned room = (MEM_AP_TAR_WINDOW_BYTES - low % MEM_AP_TAR_WINDOW_BYTES) / 4U;
+        const unsigned count = words < room ? words : room;
+        uint32_t value = 0U;
+        if (!batch_write(&access, AP_TAR_W, low))
+            return access.status;
+        for (unsigned i = 0; i < count; ++i) {
+            if (write) {
+                if (!batch_write(&access, AP_DRW_W, probex_load_le32(write)))
+                    return access.status;
+                write += 4U;
+            } else {
+                if (!batch_word(&access, AP_DRW_R, &value))
+                    return access.status;
+                if (window->jtag || i) {
+                    probex_store_le32(read, value);
+                    read += 4U;
+                }
+            }
+        }
+        if (!batch_complete_ap(&access, &value) || !batch_check_status(&access))
+            return access.status;
+        if (!write && !window->jtag) {
+            probex_store_le32(read, value);
+            read += 4U;
+        }
+        words -= count;
+        address += count * 4U;
+    }
+    if (window->long_address && (high || !(uint32_t)address))
+        return apv2_set_high(&access, 0U);
     return PROBER_STATUS_OK;
 }
 
